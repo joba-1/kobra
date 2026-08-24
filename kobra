@@ -499,6 +499,67 @@ def cmd_why():
         print("nothing reported - printer is not complaining")
 
 
+EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+
+
+def _read_events():
+    if not os.path.exists(EVENTS):
+        return []
+    with open(EVENTS) as f:
+        return f.readlines()
+
+
+def _fmt_event(rec):
+    bits = "%s  %-5s %s/%s printer=%s job=%s code=%s  %s" % (
+        rec.get("ts", "?"), rec.get("kind", "?"), rec.get("type"),
+        rec.get("action"), rec.get("printer_state"), rec.get("job_state"),
+        rec.get("code"), rec.get("msg") or "")
+    if rec.get("layer") is not None:
+        bits += "\n     layer %s/%s" % (rec.get("layer"), rec.get("total_layers"))
+    return bits
+
+
+def cmd_log():
+    """kobra log [N] - show the last N persistent-logger events (default 20).
+
+    Reads ~/.config/kobra/events.jsonl, written continuously by the
+    kobra-logger service (systemctl --user status kobra-logger) so state
+    changes and fault/reason broadcasts are captured even when nothing was
+    watching live - unlike `kobra why`, which only listens for a short window
+    you have to be running at the right time.
+    """
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+    lines = _read_events()
+    if not lines:
+        sys.exit("no events logged yet - is kobra-logger running? "
+                  "(systemctl --user status kobra-logger)")
+    for line in (lines[-n:] if n > 0 else []):
+        try:
+            print(_fmt_event(json.loads(line)))
+        except Exception:
+            pass
+
+
+def cmd_lasterror():
+    """kobra last-error - most recent fault/reason line from the persistent log.
+
+    Unlike `kobra why`, which only listens live for a short window, this
+    reads history recorded continuously by the kobra-logger service - so it
+    also answers for pauses/faults that happened before you started asking.
+    """
+    lines = _read_events()
+    for line in reversed(lines):
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("kind") == "fault":
+            print(_fmt_event(rec))
+            return
+    sys.exit("no fault recorded in the log "
+             "(systemctl --user status kobra-logger to check it's running)")
+
+
 def _hex_to_rgb(v):
     v = v.strip().lstrip("#")
     if len(v) != 6:
@@ -830,7 +891,7 @@ def cmd_help():
 
     print("kobra <command> [args]   - Anycubic Kobra S1 over the LAN\n")
     gruppen = [
-        ("status and info", ["status", "watch", "why", "slots", "speed"]),
+        ("status and info", ["status", "watch", "why", "log", "last-error", "slots", "speed"]),
         ("running a job",   ["pause", "resume", "stop"]),
         ("camera",          ["camera", "snapshot", "stream"]),
         ("head and nozzle", ["home", "move", "service", "cooldown", "release"]),
@@ -862,7 +923,8 @@ cmds = {"status": cmd_status, "watch": cmd_watch,
         "stream": cmd_stream, "speed": cmd_speed,
         "pause": cmd_pause, "resume": cmd_resume,
         "stop": cmd_stop, "cancel": cmd_stop,
-        "why": cmd_why, "setslot": cmd_setslot,
+        "why": cmd_why, "log": cmd_log, "last-error": cmd_lasterror,
+        "setslot": cmd_setslot,
         "move": cmd_move, "home": cmd_home,
         "service": cmd_service, "cooldown": cmd_cooldown,
         "release": cmd_release,

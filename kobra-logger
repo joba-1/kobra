@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Persistent listener for the Kobra S1's own MQTT broker (no cloud).
+
+Runs forever (meant to be a systemd --user service) and appends every
+state change and every fault/reason broadcast to ~/.config/kobra/events.jsonl,
+so `kobra last-error` / `kobra log` can answer for events that happened
+before anyone was watching live - the gap `kobra why` has, since it only
+listens for a short window while it is running.
+
+Connection logic duplicated from ~/bin/kobra rather than imported: kobra is
+a standalone script, not a package, and each tool here is self-contained.
+"""
+import socket, ssl, struct, time, json, os, uuid, sys
+
+CFG = os.path.expanduser("~/.config/kobra")
+conn = json.load(open(CFG + "/conn.json"))
+HOST = conn["ip"]; PORT = 9883
+USER = conn["username"].encode(); PASS = conn["password"].encode()
+D = conn["deviceId"]; M = str(conn["modeId"])
+BASE = "anycubic/anycubicCloud/v1"
+PUB = BASE + "/printer/public/" + M + "/" + D + "/"
+
+EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+MAX_BYTES = 5_000_000
+
+
+def enc(b):
+    return struct.pack("!H", len(b)) + b
+
+
+def vlen(n):
+    o = b""
+    while True:
+        b = n % 128
+        n //= 128
+        o += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return o
+
+
+def rl(s):
+    m = 1
+    v = 0
+    while True:
+        b = s.recv(1)[0]
+        v += (b & 127) * m
+        m *= 128
+        if not b & 128:
+            return v
+
+
+def connect():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(CFG + "/client.crt", CFG + "/client.key")
+    s = ctx.wrap_socket(socket.create_connection((HOST, PORT), timeout=15))
+    cid = ("kobra-logger-%s" % uuid.uuid4().hex[:8]).encode()
+    pk = enc(b"MQTT") + bytes([4, 0xC2]) + struct.pack("!H", 60) + enc(cid) + enc(USER) + enc(PASS)
+    s.send(bytes([0x10]) + vlen(len(pk)) + pk)
+    r = s.recv(4)
+    if len(r) < 4 or r[3] != 0:
+        raise OSError("MQTT connect refused rc=%s" % (r[3] if len(r) > 3 else "?"))
+    sub = struct.pack("!H", 1) + enc((PUB + "#").encode()) + bytes([0])
+    s.send(bytes([0x82]) + vlen(len(sub)) + sub)
+    s.recv(5)
+    return s
+
+
+def read(s, timeout):
+    s.settimeout(timeout)
+    h = s.recv(1)
+    if not h:
+        raise OSError("connection closed")
+    if h[0] >> 4 != 3:
+        n = rl(s)
+        if n:
+            s.recv(n)
+        return ("", None)
+    n = rl(s)
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise OSError("connection closed mid-message")
+        b += c
+    tl = struct.unpack("!H", b[:2])[0]
+    top = b[2:2 + tl].decode("utf8", "replace").replace(PUB, "")
+    try:
+        return (top, json.loads(b[2 + tl:].decode()))
+    except Exception:
+        return (top, None)
+
+
+def rotate_if_big():
+    """Keep the newest half of EVENTS, in place, via one atomic rename.
+
+    A single file (never a `.1` sidecar) so a concurrent reader's plain
+    open()+read() always sees one consistent version - either whatever was
+    there before rotation or the freshly rotated content, never a stitched
+    view split across a rename. Rotation happens on the same filesystem, so
+    os.replace() is atomic.
+    """
+    try:
+        if os.path.getsize(EVENTS) <= MAX_BYTES:
+            return
+        with open(EVENTS) as f:
+            lines = f.readlines()
+        keep = lines[len(lines) // 2:]
+        tmp = EVENTS + ".tmp"
+        with open(tmp, "w") as f:
+            f.writelines(keep)
+        os.replace(tmp, EVENTS)
+    except FileNotFoundError:
+        pass
+
+
+def log(rec):
+    rotate_if_big()
+    rec["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with open(EVENTS, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(json.dumps(rec), flush=True)
+
+
+def run_once(prev):
+    s = connect()
+    last_ping = time.time()
+    # top-level m["state"] is message-delivery status ("done"/"success"), NOT
+    # printer or job state - those are nested under data.state (printer:
+    # free/busy/preheating/auto_leveling/...) and data.project.state (job:
+    # printing/paused/auto_leveling/...). Track both nested fields.
+    # `prev` is owned by main() and persists across reconnects, so a network
+    # blip does not make an unchanged state look like a fresh transition.
+    while True:
+        try:
+            topic, m = read(s, 65)
+        except socket.timeout:
+            m = None
+        if m:
+            code, msg = m.get("code"), m.get("msg")
+            typ, action = m.get("type"), m.get("action")
+            data = m.get("data") or {}
+            project = data.get("project") or {}
+            printer_state = data.get("state")
+            job_state = project.get("state")
+            fault = code not in (None, 200) or (msg and msg not in ("", "done"))
+            fault_key = (typ, action, code, msg) if fault else None
+
+            base = {"type": typ, "action": action, "code": code, "msg": msg,
+                    "printer_state": printer_state, "job_state": job_state,
+                    "layer": project.get("curr_layer"),
+                    "total_layers": project.get("total_layers"),
+                    "topic": topic}
+
+            if fault and fault_key != prev["fault"]:
+                log(dict(base, kind="fault"))
+                prev["fault"] = fault_key
+            elif not fault:
+                prev["fault"] = None
+
+            if (printer_state, job_state) != (prev["printer"], prev["job"]) \
+                    and (printer_state is not None or job_state is not None):
+                log(dict(base, kind="state"))
+                prev["printer"], prev["job"] = printer_state, job_state
+
+        if time.time() - last_ping > 25:
+            s.send(bytes([0xC0, 0x00]))
+            last_ping = time.time()
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+    prev = {"printer": None, "job": None, "fault": None}
+    while True:
+        try:
+            run_once(prev)
+        except Exception as e:
+            print("kobra-logger: %s, reconnecting in 5s" % e, file=sys.stderr, flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
