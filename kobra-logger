@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """Persistent listener for the Kobra S1's own MQTT broker (no cloud).
 
-Runs forever (meant to be a systemd --user service) and appends every
-state change and every fault/reason broadcast to ~/.config/kobra/events.jsonl,
-so `kobra last-error` / `kobra log` can answer for events that happened
-before anyone was watching live - the gap `kobra why` has, since it only
-listens for a short window while it is running.
+Runs forever (meant to be a systemd --user service) and:
+
+ * appends every state change and every fault/reason broadcast to
+   ~/.config/kobra/events.jsonl, so `kobra last-error` / `kobra log` can
+   answer for events that happened before anyone was watching live - the gap
+   `kobra why` has, since it only listens for a short window while running;
+ * keeps the single latest message seen per MQTT topic in
+   ~/.config/kobra/last_seen.json, so `kobra status [topic]` can answer
+   instantly from cache instead of opening a connection and waiting for the
+   printer to push a fresh one. This is a last-seen cache, not history - one
+   entry per topic, overwritten every time. There are few enough distinct
+   topics (info/report, print/*, multiColorBox/*, tempature/*, ...) that
+   caching all of them is cheap and simpler than special-casing which ones
+   matter.
 
 Connection logic duplicated from ~/bin/kobra rather than imported: kobra is
 a standalone script, not a package, and each tool here is self-contained.
 """
-import socket, ssl, struct, time, json, os, uuid, sys
+import socket, ssl, struct, time, json, os, uuid, sys, select
 
 CFG = os.path.expanduser("~/.config/kobra")
 conn = json.load(open(CFG + "/conn.json"))
@@ -22,6 +31,17 @@ PUB = BASE + "/printer/public/" + M + "/" + D + "/"
 
 EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
 MAX_BYTES = 5_000_000
+FAULT_COOLDOWN_S = 300  # re-log an unchanged, still-ongoing fault at most this often
+CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
+CACHE_FLUSH_S = 1.0
+CMD = BASE + "/web/printer/" + M + "/" + D + "/"
+# Paired with kobra's STALE_S (currently 5.0) - keep POLL_S + CACHE_FLUSH_S
+# comfortably under STALE_S, or `kobra status` starts falling back to a live
+# query on every call, quietly defeating the cache. No shared source of
+# truth between the two files (each tool here is self-contained), so this
+# comment is the only thing keeping them paired - check kobra's STALE_S
+# before changing this.
+POLL_S = 2.0
 
 
 def enc(b):
@@ -92,6 +112,14 @@ def read(s, timeout):
         return (top, None)
 
 
+def send(s, typ, action="query"):
+    body = json.dumps({"type": typ, "action": action,
+                       "timestamp": int(time.time() * 1000),
+                       "msgid": str(uuid.uuid4()), "data": None}).encode()
+    pub = enc((CMD + typ).encode()) + body
+    s.send(bytes([0x30]) + vlen(len(pub)) + pub)
+
+
 def rotate_if_big():
     """Keep the newest half of EVENTS, in place, via one atomic rename.
 
@@ -123,20 +151,52 @@ def log(rec):
     print(json.dumps(rec), flush=True)
 
 
-def run_once(prev):
+def flush_cache(seen):
+    """Atomic full rewrite - a reader's one open()+read() never sees a
+    half-written file, same reasoning as rotate_if_big()."""
+    tmp = CACHE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(seen, f)
+    os.replace(tmp, CACHE)
+
+
+def run_once(prev, seen):
     s = connect()
     last_ping = time.time()
+    last_query = 0.0    # 0 so the first loop iteration polls immediately
+    last_flush = 0.0
+    dirty = False
     # top-level m["state"] is message-delivery status ("done"/"success"), NOT
     # printer or job state - those are nested under data.state (printer:
     # free/busy/preheating/auto_leveling/...) and data.project.state (job:
     # printing/paused/auto_leveling/...). Track both nested fields.
     # `prev` is owned by main() and persists across reconnects, so a network
     # blip does not make an unchanged state look like a fresh transition.
+    #
+    # info/report is NOT pushed spontaneously by the printer - it only
+    # arrives in response to an explicit query from some client (verified
+    # empirically 2026-08-24: it went stale for 40+s with kobra-logger
+    # running and nobody else asking). So kobra-logger polls it itself,
+    # rather than relying on `kobra status` callers to happen to overlap
+    # with someone else's query - otherwise the whole point of caching a
+    # "fresh enough" snapshot doesn't hold.
     while True:
-        try:
-            topic, m = read(s, 65)
-        except socket.timeout:
-            m = None
+        # select() only peeks readiness, so it cannot desync the stream the
+        # way a short read() timeout can: read() does several recv() calls
+        # per message under one settimeout(), and a timeout partway through
+        # (header read but not yet the body) leaves the socket misaligned
+        # for every later parse. Gate wake-ups with select() at the 2s cadence
+        # we actually want, but once bytes are known available, give read()
+        # a long budget (65s) to finish that one message cleanly.
+        readable, _, _ = select.select([s], [], [], 2.0)
+        if readable:
+            try:
+                topic, m = read(s, 65)
+            except socket.timeout:
+                m = None
+        else:
+            topic, m = "", None
+        now = time.time()
         if m:
             code, msg = m.get("code"), m.get("msg")
             typ, action = m.get("type"), m.get("action")
@@ -144,8 +204,14 @@ def run_once(prev):
             project = data.get("project") or {}
             printer_state = data.get("state")
             job_state = project.get("state")
-            fault = code not in (None, 200) or (msg and msg not in ("", "done"))
-            fault_key = (typ, action, code, msg) if fault else None
+            # exclude "info": it is only ever a solicited reply to a query
+            # (ours, every POLL_S, or anyone else's) - a transient non-200
+            # reply to that self-generated traffic is not a printer fault.
+            # Genuine faults surface on other topics (print/*, fod, alarm,
+            # aiDetect - see kobra why's docstring).
+            fault = typ != "info" and (
+                code not in (None, 200) or (msg and msg not in ("", "done")))
+            fault_key = (code, msg) if fault else None
 
             base = {"type": typ, "action": action, "code": code, "msg": msg,
                     "printer_state": printer_state, "job_state": job_state,
@@ -153,20 +219,45 @@ def run_once(prev):
                     "total_layers": project.get("total_layers"),
                     "topic": topic}
 
-            if fault and fault_key != prev["fault"]:
-                log(dict(base, kind="fault"))
-                prev["fault"] = fault_key
-            elif not fault:
-                prev["fault"] = None
+            # Keyed by the raw topic (same identity the last-seen cache uses
+            # below - topic already encodes type+action for every topic seen
+            # on this printer, e.g. "info/report", so there is no need for a
+            # second, separate identity scheme). Re-arms on a cooldown rather
+            # than clearing on the next non-fault message on that topic: a
+            # topic can carry both routine and fault variants interleaved
+            # (e.g. print/report sends routine progress AND fault codes), so
+            # clearing on any non-fault message reproduces the exact
+            # log-flooding bug this was meant to fix, just scoped to one
+            # topic instead of across all of them (found in review,
+            # 2026-08-24). Never clearing at all means a fault that is
+            # genuinely still ongoing still gets a fresh log line every
+            # FAULT_COOLDOWN_S, which is useful, not noise.
+            if fault:
+                prior = prev["fault"].get(topic)
+                if prior is None or prior[0] != fault_key \
+                        or now - prior[1] > FAULT_COOLDOWN_S:
+                    log(dict(base, kind="fault"))
+                    prev["fault"][topic] = (fault_key, now)
 
             if (printer_state, job_state) != (prev["printer"], prev["job"]) \
                     and (printer_state is not None or job_state is not None):
                 log(dict(base, kind="state"))
                 prev["printer"], prev["job"] = printer_state, job_state
 
-        if time.time() - last_ping > 25:
+            seen[topic] = {"ts": now, "msg": m}
+            dirty = True
+
+        if dirty and now - last_flush >= CACHE_FLUSH_S:
+            flush_cache(seen)
+            last_flush, dirty = now, False
+
+        if now - last_ping > 25:
             s.send(bytes([0xC0, 0x00]))
-            last_ping = time.time()
+            last_ping = now
+
+        if now - last_query >= POLL_S:
+            send(s, "info")
+            last_query = now
 
 
 def main():
@@ -174,10 +265,11 @@ def main():
         sys.stdout.reconfigure(line_buffering=True)
     except AttributeError:
         pass
-    prev = {"printer": None, "job": None, "fault": None}
+    prev = {"printer": None, "job": None, "fault": {}}
+    seen = {}
     while True:
         try:
-            run_once(prev)
+            run_once(prev, seen)
         except Exception as e:
             print("kobra-logger: %s, reconnecting in 5s" % e, file=sys.stderr, flush=True)
             time.sleep(5)

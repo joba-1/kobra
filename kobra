@@ -114,8 +114,24 @@ def fmt(d):
     return out
 
 
-def cmd_status():
-    """kobra status - one-line summary: state, temperatures, job, ETA."""
+CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
+# Paired with kobra-logger's POLL_S (currently 2.0) + CACHE_FLUSH_S (1.0) -
+# keep a comfortable margin over their sum or this cache path rarely fires.
+# No shared source of truth (each tool here is self-contained), so this
+# comment is the only thing keeping them paired - check kobra-logger's
+# POLL_S/CACHE_FLUSH_S before changing this.
+STALE_S = 5.0
+
+
+def _load_cache():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _live_status():
     s = connect()
     send(s, "info")
     t0 = time.time()
@@ -125,6 +141,51 @@ def cmd_status():
             print(fmt(r[1]["data"]))
             return
     sys.exit("no reply from printer")
+
+
+def cmd_status():
+    """kobra status [topic] - one-line summary: state, temperatures, job, ETA.
+
+    With no topic: served from the cache kobra-logger keeps warm
+    (~/.config/kobra/last_seen.json) whenever it is fresher than 5s.
+    kobra-logger actively polls "info" every 2s to keep this cache fresh -
+    the printer does NOT push info/report spontaneously on its own, so
+    without that poll loop this cache would go stale (verified empirically:
+    40+s stale with nothing querying it) and this fast path would rarely
+    fire. Falls back to a live query (the old behaviour) if the cache is
+    missing or stale, e.g. kobra-logger is not running.
+
+    With a topic (matched case-insensitively as a substring against either
+    the raw MQTT topic or the message's own "type", e.g. "multicolorbox",
+    "print", "tempature" - the same type names `kobra raw` uses): dump
+    whatever kobra-logger last saw for each matching topic, with its age.
+    A generic read-only window into anything the printer broadcasts, not
+    just what kobra has a dedicated formatter for.
+    """
+    topic_arg = sys.argv[2] if len(sys.argv) > 2 else None
+    cache = _load_cache()
+
+    if topic_arg:
+        needle = topic_arg.lower()
+        matches = {k: v for k, v in cache.items()
+                   if needle in k.lower()
+                   or needle in str((v.get("msg") or {}).get("type") or "").lower()}
+        if not matches:
+            sys.exit("nothing cached for topic %r yet - kobra-logger running? "
+                      "(systemctl --user status kobra-logger) or try "
+                      "'kobra raw <type>' for a live query" % topic_arg)
+        for k, v in sorted(matches.items()):
+            print("--- %s (age %.1fs) ---" % (k, time.time() - v["ts"]))
+            print(json.dumps(v["msg"], indent=2))
+        return
+
+    entry = cache.get("info/report")
+    if entry:
+        data = (entry.get("msg") or {}).get("data")
+        if data and time.time() - entry["ts"] <= STALE_S:
+            print(fmt(data))
+            return
+    _live_status()
 
 
 def cmd_watch():
@@ -528,7 +589,10 @@ def cmd_log():
     watching live - unlike `kobra why`, which only listens for a short window
     you have to be running at the right time.
     """
-    n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+    try:
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+    except ValueError:
+        sys.exit("N must be a number")
     lines = _read_events()
     if not lines:
         sys.exit("no events logged yet - is kobra-logger running? "
