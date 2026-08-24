@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Slice an STL to gcode headlessly with AnycubicSlicerNext.
+
+    kobra-slice model.stl [-o out.gcode] [--layer 0.2] [--max-speed 60]
+                 [--filament PETG] [--brim] [--skirt N] [--json]
+
+Runs the slicer inside the ubuntu-nvidia distrobox, applying settings by
+patching a copy of a profile JSON (the CLI has no per-setting flags).
+Prints the ETA and filament usage read back from the gcode header.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SYS = os.path.expanduser("~/.config/AnycubicSlicerNext/system/Anycubic")
+USER = os.path.expanduser("~/.config/AnycubicSlicerNext/user/579964")
+MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.15"
+# The process profile lists compatible_printers by this exact name, so the
+# merged machine must be handed to the slicer under it whatever the user
+# profile is called - otherwise: "process not compatible with printer".
+SYSTEM_MACHINE_NAME = "Anycubic Kobra S1 0.4 nozzle"
+BOX = "ubuntu-nvidia"
+
+
+def die(msg):
+    sys.exit("kobra-slice: " + msg)
+
+
+def find_profile(kind, needle):
+    """Find a process/filament profile by substring, user profiles first."""
+    hits = []
+    for root in (os.path.join(USER, kind), os.path.join(USER, kind, "base"),
+                 os.path.join(SYS, kind)):
+        if not os.path.isdir(root):
+            continue
+        for f in sorted(os.listdir(root)):
+            if f.endswith(".json") and needle.lower() in f.lower():
+                hits.append(os.path.join(root, f))
+    if not hits:
+        die("no %s profile matching %r" % (kind, needle))
+    return hits[0]
+
+
+def resolve_profile(path, kind):
+    """Load a profile, merging user overlays onto the system profile.
+
+    A profile saved by the GUI is a sparse overlay - typically ~15 keys plus
+    an "inherits" name - not a complete profile, and it omits "type". Handing
+    one to the CLI directly either aborts with "unknown config type" or, once
+    type is injected, **segfaults** the slicer. So walk the inherits chain and
+    merge onto the full system profile.
+    """
+    d = json.load(open(path))
+    chain = [d]
+    seen = {os.path.basename(path)}
+    parent = d.get("inherits")
+    while parent:
+        cand = os.path.join(SYS, kind, parent + ".json")
+        if not os.path.exists(cand):
+            for root in (os.path.join(USER, kind),
+                         os.path.join(USER, kind, "base")):
+                alt = os.path.join(root, parent + ".json")
+                if os.path.exists(alt):
+                    cand = alt
+                    break
+        if not os.path.exists(cand) or os.path.basename(cand) in seen:
+            break
+        seen.add(os.path.basename(cand))
+        p = json.load(open(cand))
+        chain.append(p)
+        parent = p.get("inherits")
+
+    merged = {}
+    for layer in reversed(chain):          # system first, user overrides last
+        merged.update(layer)
+    merged["type"] = kind
+    merged["inherits"] = ""
+    merged["from"] = "User"
+    if not merged.get("name"):
+        merged["name"] = os.path.splitext(os.path.basename(path))[0]
+    return merged
+
+
+def write_profile(d, workdir, tag):
+    out = os.path.join(workdir, tag + ".json")
+    json.dump(d, open(out, "w"), indent=1)
+    return out
+
+
+PURGE_Z_RE = re.compile(r"^(G1 Z)(\.?\d*\.?\d+)( F\d+)?", re.M)
+
+
+def shift_purge_z(machine_d, dz, layer_h=None):
+    """Fix the hardcoded purge-line Z heights.
+
+    The purge line lives in the machine profile's before_layer_change_gcode
+    with literal heights (G1 Z0.50 / G1 Z.25 / G1 Z0.5). The slicer's z_offset
+    shifts every MODEL move but leaves these untouched, so with a low nozzle
+    the purge clogs before the part ever starts - which is exactly the
+    11518 "Filament is stuck" failure.
+
+    Two corrections:
+      * every height is raised by dz, so the purge follows the z_offset;
+      * the DRAWING height (the lowest of the three) is then set to the first
+        layer height, so the purge is laid down exactly like the model's
+        first layer instead of 0.05 mm above it. The stock 0.25 assumes a
+        0.20 mm layer; at any other layer height the purge was squashed or
+        floating, and a squashed purge is what jams the nozzle.
+    """
+    if not dz and not layer_h:
+        return 0
+    dz = dz or 0.0
+    key = "before_layer_change_gcode"
+    g = machine_d.get(key)
+    if not g or "PURGE LINE" not in str(g):
+        return 0
+    was_list = isinstance(g, list)
+    text = g[0] if was_list else str(g)
+
+    hoehen = [float(m.group(2)) for m in PURGE_Z_RE.finditer(text)]
+    zeichnet = min(hoehen) if hoehen else None
+
+    n = [0]
+
+    def bump(m):
+        z = float(m.group(2))
+        n[0] += 1
+        if layer_h and zeichnet is not None and abs(z - zeichnet) < 1e-9:
+            neu_z = layer_h + dz       # Purge auf Objekthoehe (inkl. z_offset)
+        else:
+            neu_z = z + dz
+        return "%s%.3f%s" % (m.group(1), neu_z, m.group(3) or "")
+
+    text = PURGE_Z_RE.sub(bump, text)
+    machine_d[key] = [text] if was_list else text
+    return n[0]
+
+
+def build_process(args, workdir):
+    """Copy a process profile and patch the requested settings into it."""
+    base = find_profile("process", args.process)
+    d = resolve_profile(base, "process")
+
+    # The shipped 0.20mm profile is inconsistent with the S1 machine profile:
+    # retraction_distances_when_cut must be inside [10,18] or the slicer aborts.
+    v = d.get("retraction_distances_when_cut")
+    try:
+        bad = v is None or not (10 <= float(
+            v[0] if isinstance(v, list) else v) <= 18)
+    except (TypeError, ValueError):
+        bad = True
+    if bad:
+        d["retraction_distances_when_cut"] = "10"
+
+    d["name"] = "kobra-slice"
+    d["from"] = "User"
+    d["inherits"] = ""
+
+    if args.layer:
+        d["layer_height"] = str(args.layer)
+    if args.first_layer_width:
+        # Menge der ersten Lage getrennt von der Duesenhoehe steuern.
+        # initial_layer_line_width x initial_layer_print_height ergibt den
+        # Querschnitt; z_offset verschiebt NUR die Duese, nicht die Menge.
+        # Duese tiefer + Bahn breiter = das Material wird in die Struktur
+        # der PEI-Platte gequetscht statt lose aufgelegt.
+        d["initial_layer_line_width"] = str(args.first_layer_width)
+    if not args.brim:
+        d["brim_type"] = "no_brim"
+        d["brim_width"] = "0"
+    d["skirt_loops"] = str(args.skirt)
+    # Without this the slicer falls back to "Engineering Plate", whose
+    # eng_plate_temp is 0 - the bed never heats and the part detaches
+    # mid-print. This printer has a textured PEI plate (100 C for PETG).
+    d["curr_bed_type"] = args.plate
+
+    if args.ironing:
+        # the stock profile has ironing_type "no ironing"; the rest of the
+        # ironing_* keys are already sensible defaults
+        d["ironing_type"] = "topmost"
+
+    if not args.fast_overhangs:
+        # A spherical dimple's ceiling starts at ~14 deg from horizontal, i.e.
+        # almost fully unsupported, and at 3.6 mm across it is under
+        # max_bridge_length so the slicer treats it as a bridge. bridge_speed 50
+        # is quick for that; and overhang_1_4_speed 0 means "no slowdown" for
+        # the first quarter, which is where the lip forms.
+        d["bridge_speed"] = "20"
+        d["overhang_1_4_speed"] = "50"
+        d["thick_bridges"] = "1"
+        # The stock max_bridge_length (10mm) is too short for many real
+        # unsupported spans - anything longer silently falls back to normal
+        # (fast, non-bridge) infill speed over open air, printing
+        # thin/gappy/sagging lines. 20mm is a reasonably printable
+        # unsupported span in general; wider gaps need real supports
+        # regardless of bridge settings (confirmed: didn't fix a 26mm box
+        # ceiling on the 2026-08-17 speed test tile - that's a support
+        # problem, not a slicer-setting problem).
+        d["max_bridge_length"] = "20"
+    if args.timelapse is not None:
+        d["timelapse_type"] = str(args.timelapse)
+
+    capped = []
+    if args.max_speed:
+        for k, val in list(d.items()):
+            if not k.endswith("_speed") or k.startswith("travel"):
+                continue
+            try:
+                if float(val) > args.max_speed:
+                    d[k] = str(args.max_speed)
+                    capped.append(k)
+            except (TypeError, ValueError):
+                pass
+
+    out = os.path.join(workdir, "process.json")
+    json.dump(d, open(out, "w"), indent=1)
+    return base, out, capped
+
+
+def gcode_info(path):
+    """Pull the summary the slicer writes into the gcode header."""
+    want = {
+        "estimated printing time (normal mode)": "eta",
+        "filament used [g]": "filament_g",
+        "filament used [mm]": "filament_mm",
+        "layer_height": "layer_height",
+        "brim_type": "brim_type",
+        "skirt_loops": "skirt_loops",
+        "outer_wall_speed": "outer_wall_speed",
+        "nozzle_temperature": "nozzle_temp",
+        "hot_plate_temp": "bed_temp",
+        "total layers count": "layers",
+    }
+    info = {}
+    with open(path, "rb") as fh:
+        for line in fh:
+            if not line.startswith(b";"):
+                continue
+            try:
+                s = line.decode("utf8", "replace").lstrip("; ").strip()
+            except Exception:
+                continue
+            if "=" not in s:
+                continue
+            k, _, v = s.partition("=")
+            k, v = k.strip(), v.strip()
+            if k in want:
+                info.setdefault(want[k], v)
+            if len(info) == len(want):
+                break
+    return info
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stl")
+    ap.add_argument("-o", "--output", help="output .gcode path")
+    ap.add_argument("--layer", type=float, default=0.2, help="layer height mm")
+    ap.add_argument("--max-speed", type=float, default=60,
+                    help="cap all print speeds (mm/s); 0 = leave profile alone")
+    ap.add_argument("--filament",
+                    default="GEEETECH PETG BTBD072BN @Anycubic Kobra S1 0.4 nozzle - joba transparent",
+                    help="filament profile substring, e.g. 'Geeetech PETG'")
+    ap.add_argument("--process", default="0.20mm Standard @Anycubic Kobra S1 0.4",
+                    help="process profile substring")
+    ap.add_argument("--plate", default="Textured PEI Plate",
+                    help="build plate type; picks the bed temperature. "
+                         "The slicer default is Engineering Plate, whose "
+                         "temp is 0 - i.e. an UNHEATED bed")
+    ap.add_argument("--machine", default=MACHINE_DEFAULT,
+                    help="machine profile substring (carries z_offset)")
+    ap.add_argument("--z-offset", type=float, default=0.15,
+                    help="nozzle height for layer 1 in mm (default 0.15, "
+                         "calibrated 2026-08-17: 0 smears and clogs the "
+                         "purge, 0.35 will not adhere). Also shifts the "
+                         "hardcoded purge line.")
+    ap.add_argument("--brim", action="store_true", help="keep the brim")
+    ap.add_argument("--skirt", type=int, default=0, help="skirt loops")
+    ap.add_argument("--no-orient", action="store_true",
+                    help="do not auto-pick the flattest orientation")
+    ap.add_argument("--no-arrange", action="store_true",
+                    help="do not auto-pack objects onto the bed - keep the "
+                         "placement baked into the STL. Needed whenever the "
+                         "part must land in a specific spot (e.g. avoiding "
+                         "leftovers from a previous print still on the "
+                         "plate); --arrange is on by default and otherwise "
+                         "silently repositions everything regardless of "
+                         "--no-orient, which only affects rotation")
+    ap.add_argument("--first-layer-width", type=float, default=None,
+                    metavar="MM",
+                    help="line width of the FIRST layer only (profile default "
+                         "0.5). Raises the amount of material without moving "
+                         "the nozzle - use together with a smaller --z-offset "
+                         "when the first layer's strands stay round and will "
+                         "not fuse. Try 0.6-0.7 with --z-offset 0.10")
+    ap.add_argument("--ironing", action="store_true",
+                    help="iron the top surface (slow pass at low flow "
+                         "that smooths the top solid layer)")
+    ap.add_argument("--fast-overhangs", action="store_true",
+                    help="use the stock bridge/overhang speeds instead of the "
+                         "slowed-down default. The default (bridge 50->20 "
+                         "mm/s, thicker bridge lines) measurably cleans up "
+                         "dimple/pip ceilings (a ~14 deg overhang at the "
+                         "stock speed) at a small time cost; pass this to "
+                         "get the speed back for drafts")
+    ap.add_argument("--timelapse", type=int, default=None,
+                    help="timelapse_type: 0 off, 1 smooth, 2 traditional")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    args = ap.parse_args()
+
+    stl = os.path.abspath(os.path.expanduser(args.stl))
+    if not os.path.exists(stl):
+        die("no such file: " + stl)
+    out = os.path.abspath(os.path.expanduser(
+        args.output or os.path.splitext(stl)[0] + ".gcode"))
+
+    workdir = tempfile.mkdtemp(prefix="kobra-slice-")
+    try:
+        machine_src = find_profile("machine", args.machine)
+        machine_d = resolve_profile(machine_src, "machine")
+        if args.z_offset is not None:
+            machine_d["z_offset"] = str(args.z_offset)
+        # The process profile lists compatible_printers by NAME, so a merged
+        # user machine ("... - z+0.2") no longer matches and the slicer aborts
+        # with "process not compatible with printer". Keep the system name and
+        # printer_settings_id; only the settings (z_offset, nozzle) differ.
+        machine_d["name"] = SYSTEM_MACHINE_NAME
+        machine_d["printer_settings_id"] = SYSTEM_MACHINE_NAME
+        # must stay "system": a machine profile marked User but carrying the
+        # system name is rejected as "process not compatible with printer".
+        machine_d["from"] = "system"
+        try:
+            dz = float(machine_d.get("z_offset") or 0)
+        except (TypeError, ValueError):
+            dz = 0.0
+        purge_moves = shift_purge_z(machine_d, dz, args.layer)
+        machine = write_profile(machine_d, workdir, "machine")
+
+        base_proc, proc, capped = build_process(args, workdir)
+        fil_src = find_profile("filament", args.filament)
+        filament = write_profile(resolve_profile(fil_src, "filament"),
+                                 workdir, "filament")
+
+        cmd = ("AnycubicSlicerNext --ensure-on-bed "
+               + ("--arrange 0 " if args.no_arrange else "--arrange 1 ")
+               + ("" if args.no_orient else "--orient 1 ")
+               + "--slice 0 --outputdir %s "
+                 "--load-settings %s --load-filaments %s %s" % (
+                     sh(workdir), sh(machine + ";" + proc), sh(filament),
+                     sh(stl)))
+        r = subprocess.run(["distrobox", "enter", BOX, "--", "bash", "-lc", cmd],
+                           capture_output=True, text=True)
+
+        produced = os.path.join(workdir, "plate_1.gcode")
+        if not os.path.exists(produced):
+            tail = (r.stderr or r.stdout or "").strip().splitlines()[-6:]
+            die("slicing failed:\n  " + "\n  ".join(tail))
+
+        shutil.move(produced, out)
+        info = gcode_info(out)
+        info["gcode"] = out
+        info["size_mb"] = round(os.path.getsize(out) / 1e6, 2)
+        info["profile"] = os.path.basename(base_proc)
+        info["filament_profile"] = os.path.basename(fil_src)
+        info["speed_keys_capped"] = len(capped)
+        info["machine_profile"] = os.path.basename(machine_src)
+        info["z_offset"] = machine_d.get("z_offset")
+        info["bed_type"] = args.plate
+        info["ironing"] = bool(args.ironing)
+        info["slow_overhangs"] = not args.fast_overhangs
+        info["purge_z_shifted"] = purge_moves
+        info["first_layer_width"] = args.first_layer_width
+
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print("%s  (%.2f MB)" % (out, info["size_mb"]))
+            print("  eta        %s" % info.get("eta", "?"))
+            print("  filament   %s g" % info.get("filament_g", "?"))
+            print("  layers     %s at %s mm" % (info.get("layers", "?"),
+                                                info.get("layer_height", "?")))
+            print("  speed      outer wall %s mm/s (%d keys capped)"
+                  % (info.get("outer_wall_speed", "?"), len(capped)))
+            print("  brim       %s   skirt %s" % (info.get("brim_type", "?"),
+                                                  info.get("skirt_loops", "?")))
+            print("  temps      nozzle %s  bed %s"
+                  % (info.get("nozzle_temp", "?"), info.get("bed_temp", "?")))
+            print("  filament profile: %s" % info["filament_profile"])
+            print("  machine profile:  %s  (z_offset %s)"
+                  % (info["machine_profile"], info["z_offset"]))
+            print("  bed:              %s at %s C"
+                  % (info["bed_type"], info.get("bed_temp", "?")))
+            if info["ironing"]:
+                print("  ironing:          top surfaces")
+            if info["slow_overhangs"]:
+                print("  overhangs:        bridge 20 mm/s, thick bridges")
+            if info.get("first_layer_width"):
+                print("  first layer:      line width %s mm (default 0.5)"
+                      % info["first_layer_width"])
+            if info["purge_z_shifted"]:
+                print("  purge line:       %d Z moves raised by %s mm"
+                      % (info["purge_z_shifted"], info["z_offset"]))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def sh(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+if __name__ == "__main__":
+    main()

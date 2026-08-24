@@ -1,0 +1,14 @@
+[Unit]
+Description=Kobra S1 MQTT TLS bridge (plain 127.0.0.1:1883 -> mTLS printer:9883)
+Documentation=http://job4:8000/wiki/KobraLanControl
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/socat TCP-LISTEN:1883,bind=127.0.0.1,reuseaddr,fork OPENSSL:kobra.job:9883,cert=%h/.config/kobra/client-combined.pem,verify=0,commonname=
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

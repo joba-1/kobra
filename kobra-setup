@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Extract the Kobra S1 LAN credentials from the AnycubicSlicerNext config.
+
+Creates, all mode 600 where secret:
+    ~/.config/kobra/conn.json            ip, deviceId, modeId, username, password
+    ~/.config/kobra/client.crt|.key      per-device mTLS certificate + key
+    ~/.config/kobra/client-combined.pem  both in one file, for the socat bridge
+    ~/.config/mosquitto_sub|_pub         defaults so no -u/-P on the command line
+
+Re-run after a firmware update if authentication starts failing.
+Requires: the slicer has been run once and paired with the printer over LAN.
+"""
+import base64
+import json
+import os
+import socket
+import sys
+
+SLICER_CONF = os.path.expanduser(
+    "~/.config/AnycubicSlicerNext/AnycubicSlicerNext.conf")
+CFG = os.path.expanduser("~/.config/kobra")
+
+
+def shift(data):
+    """Subtract 5 from every byte."""
+    return bytes((b - 5) % 256 for b in data)
+
+
+def deobfuscate(s):
+    """The layering is: base64 -> shift -> base64 -> shift -> JSON text.
+
+    Two rounds, not one. Plain obfuscation, not encryption.
+    """
+    return shift(base64.b64decode(shift(base64.b64decode(s))))
+
+
+def resolve_host(ip):
+    """Prefer a stable DNS name over the IP the slicer happened to record.
+
+    The slicer stores the address the printer had when it last paired. If the
+    LAN has a name for that address which still resolves back to it, use the
+    name - it survives a DHCP lease change, the raw IP does not.
+    """
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+    except OSError:
+        print("  note: no DNS name for %s, using the IP "
+              "(a DHCP change will require re-running this)" % ip)
+        return ip
+    try:
+        if ip in socket.gethostbyname_ex(name)[2]:
+            print("  using DNS name %s (resolves to %s)" % (name, ip))
+            return name
+    except OSError:
+        pass
+    print("  note: %s does not resolve back to %s, using the IP" % (name, ip))
+    return ip
+
+
+def write(path, text, secret=False):
+    with open(path, "w") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600 if secret else 0o644)
+    print("  wrote %s%s" % (path, "  (600)" if secret else ""))
+
+
+def main():
+    if not os.path.exists(SLICER_CONF):
+        sys.exit("not found: %s\n"
+                 "Run the slicer once and connect it to the printer first."
+                 % SLICER_CONF)
+
+    conf = json.load(open(SLICER_CONF))
+    try:
+        blob = conf["anycubic_remote_printing"]["machine_list_of_LAN"]
+    except KeyError:
+        sys.exit("no machine_list_of_LAN in the slicer config - "
+                 "has the slicer ever reached the printer over the LAN?")
+
+    machines = json.loads(deobfuscate(blob).decode())
+    if not machines:
+        sys.exit("machine list is empty - pair the slicer with the printer first")
+
+    m = machines[0]
+    if len(machines) > 1:
+        print("note: %d printers found, using %r"
+              % (len(machines), m.get("name")))
+
+    os.makedirs(CFG, exist_ok=True)
+    os.chmod(CFG, 0o700)
+
+    print("printer: %s at %s (firmware %s)"
+          % (m.get("name"), m.get("ip"),
+             (m.get("version") or {}).get("firmware_version", "?")))
+
+    # The address in the slicer config is whatever the printer had when it last
+    # paired - a snapshot that DHCP can invalidate. Prefer a DNS name that
+    # resolves to the same host, so the config survives a lease change.
+    host = resolve_host(m["ip"])
+
+    write(os.path.join(CFG, "conn.json"), json.dumps({
+        "ip": host,
+        "deviceId": m["deviceId"],
+        "modeId": m["modeId"],
+        "username": m["username"],
+        "password": m["password"],
+        "broker": m["broker"].replace(m["ip"], host),
+    }, indent=2) + "\n", secret=True)
+
+    write(os.path.join(CFG, "client.crt"), m["devicecrt"])
+    write(os.path.join(CFG, "client.key"), m["devicepk"], secret=True)
+    write(os.path.join(CFG, "client-combined.pem"),
+          m["devicecrt"].rstrip("\n") + "\n" + m["devicepk"], secret=True)
+
+    # defaults for the mosquitto CLI, so credentials never hit the command line
+    for name in ("mosquitto_sub", "mosquitto_pub"):
+        write(os.path.expanduser("~/.config/" + name),
+              "# Kobra S1 via the kobra-bridge service - see wiki KobraLanControl\n"
+              "-h 127.0.0.1\n-p 1883\n"
+              "-u %s\n-P %s\n" % (m["username"], m["password"]),
+              secret=True)
+
+    print("\ndone. Next:")
+    print("  systemctl --user enable --now kobra-bridge   # if not running")
+    print("  kobra status")
+
+
+if __name__ == "__main__":
+    main()

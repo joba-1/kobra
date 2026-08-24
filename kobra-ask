@@ -1,0 +1,41 @@
+#!/bin/bash
+# Ask the Kobra S1 one question over MQTT and print the reply.
+#   usage: kobra-ask [type] [action]      e.g. kobra-ask info query
+#
+# Needs the kobra-bridge service (plain MQTT on 127.0.0.1:1883) and the
+# credentials in ~/.config/mosquitto_sub and ~/.config/mosquitto_pub (mode 600),
+# so no username/password ever appears on the command line.
+set -u
+
+TYPE=${1:-info}
+ACTION=${2:-query}
+
+read -r DEV MODE <<<"$(python3 -c "
+import json, os
+c = json.load(open(os.path.expanduser('~/.config/kobra/conn.json')))
+print(c['deviceId'], c['modeId'])")"
+
+BASE=anycubic/anycubicCloud/v1
+REPLY=$BASE/printer/public/$MODE/$DEV/$TYPE/report
+ASK=$BASE/web/printer/$MODE/$DEV/$TYPE
+
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+# 1. subscribe FIRST, in the background - the reply arrives within ~1 s
+mosquitto_sub -t "$REPLY" -C 1 -W 10 > "$TMP" 2>/dev/null &
+SUB=$!
+sleep 1
+
+# 2. then publish the question
+mosquitto_pub -t "$ASK" \
+  -m "{\"type\":\"$TYPE\",\"action\":\"$ACTION\",\"timestamp\":0,\"msgid\":\"$(uuidgen)\",\"data\":null}"
+
+# 3. wait for the reply and pretty-print it
+wait $SUB
+if [ -s "$TMP" ]; then
+  python3 -m json.tool < "$TMP" 2>/dev/null || cat "$TMP"
+else
+  echo "no reply for type '$TYPE' (unknown types are ignored silently)" >&2
+  exit 1
+fi
