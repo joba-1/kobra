@@ -187,7 +187,7 @@ t0 = time.time()
 printing_since = None
 last_layer, last_layer_at, last_total = 0, t0, 0
 op_paused = False
-l1_shots, l1_mailed = [], False
+l1_shots, l1_tries, l1_mailed = [], 0, False
 log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%.0fm shots=%d"
     % (a.label, a.job or "?", a.init_max, a.l1_max, a.stall_max, a.l1_shots))
 
@@ -207,11 +207,6 @@ while True:
         if printing_since is None:
             printing_since = now
             log("layer 1 started after %.1f min" % ((now - t0) / 60))
-
-    if a.l1_shots and last_layer == 1 and len(l1_shots) < a.l1_shots:
-        s = snapshot("l1")
-        if s:
-            l1_shots.append(s)
 
     if l1_shots and last_layer >= 2 and not l1_mailed:
         l1_mailed = True
@@ -289,5 +284,15 @@ while True:
               "Seit %.0f Minuten keine neue Schicht - der Druck haengt vermutlich."
               % ((now - last_layer_at) / 60))
         sys.exit(1)
+
+    # Ganz am Ende: eine haengende Kamera darf die Fehlererkennung oben nicht
+    # verzoegern. Und gezaehlt werden Versuche, nicht Erfolge - sonst bleibt
+    # die Bedingung bei scheiternden Aufnahmen dauerhaft wahr und kostet jeden
+    # Poll bis zu einen snapshot-Timeout.
+    if a.l1_shots and last_layer == 1 and l1_tries < a.l1_shots:
+        l1_tries += 1
+        shot = snapshot("l1")
+        if shot:
+            l1_shots.append(shot)
 
     time.sleep(a.poll)
