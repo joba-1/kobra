@@ -11,9 +11,10 @@ Alerts on: any fault broadcast, a self-pause, a job that ends early, an over-lon
 init or first layer, and a layer counter that stops advancing.
 Exits quietly when the print completes.
 
-  kobra-watch.py --label "Spulen-Gleitring" --init-max 20 --l1-max 15 --stall-max 12
+  kobra-watch.py --label "Spulen-Gleitring" --init-max 20 --l1-max 15 \\
+                 --stall-max 12 --l1-shots 4
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, datetime, json, os, re, subprocess, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--label", required=True,
@@ -25,12 +26,16 @@ ap.add_argument("--l1-max", type=float, default=50,
 ap.add_argument("--stall-max", type=float, default=45,
                 help="minutes the layer counter may stand still")
 ap.add_argument("--poll", type=float, default=30, help="seconds between polls")
+ap.add_argument("--l1-shots", type=int, default=0, metavar="N",
+                help="take N chamber snapshots during layer 1 and mail them "
+                     "once layer 2 starts (0 = off)")
 ap.add_argument("--job", default="", help="gcode name, logged only")
 a = ap.parse_args()
 
 INIT_MAX, L1_MAX, STALL_MAX = a.init_max * 60, a.l1_max * 60, a.stall_max * 60
 slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label).strip("-").lower()
 EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+MAILER = os.path.expanduser("~/bin/send-mail.py")
 LOG = os.path.expanduser("~/.config/kobra/watch-%s.log" % slug)
 
 
@@ -60,17 +65,45 @@ def parse(txt):
             int(ly.group(2)) if ly else 0)
 
 
-def alert(subject, body):
-    shot = "/tmp/kobra-alert-%s.jpg" % time.strftime("%Y%m%d-%H%M%S")
+def snapshot(tag):
+    """Best-effort chamber snapshot. Returns a path, or None."""
+    p = "/tmp/kobra-%s-%s.jpg" % (tag, time.strftime("%Y%m%d-%H%M%S"))
+    try:
+        run(["kobra", "snapshot", p])
+        return p if os.path.exists(p) else None
+    except Exception as e:
+        log("snapshot failed: %s" % e)
+        return None
+
+
+def send_mail(subject, body, attach=()):
+    """Mail, guarded end to end. Never raises, returns True on delivery.
+
+    Callers run at the exact moment the watchdog must not die. send-mail.py is
+    deployed per host and is simply absent on some, so an unguarded call here
+    would raise out of the poll loop and leave the print with no watcher and no
+    log line. The return code is checked too: a bad SMTP password would other-
+    wise leave a log claiming an alert was delivered when none was.
+    """
     args = []
-    run(["kobra", "snapshot", shot])
-    if os.path.exists(shot):
-        args = ["--attach", shot]
+    for p in attach:
+        if p and os.path.exists(p):
+            args += ["--attach", p]
+    try:
+        r = subprocess.run([MAILER, subject] + args, input=body, text=True, timeout=180)
+        ok = r.returncode == 0
+        log(("MAILED: " if ok else "MAIL FAILED rc=%d: " % r.returncode) + subject)
+        return ok
+    except Exception as e:
+        log("MAIL FAILED (%s): %s" % (e, subject))
+        return False
+
+
+def alert(subject, body):
+    shot = snapshot("alert")
     body += "\n\n-- letzte Statusausgabe --\n" + status()
     body += "\n-- letzter Fehler laut kobra last-error --\n" + run(["kobra", "last-error"], 60)
-    subprocess.run([os.path.expanduser("~/bin/send-mail.py"), subject] + args,
-                   input=body, text=True)
-    log("MAILED: " + subject)
+    send_mail(subject, body, [shot])
 
 
 NOISE = ("device on", "device off")
@@ -78,76 +111,158 @@ NOISE = ("device on", "device off")
 # 10401 pause, 10601 stop - not faults, and mailing about them is a false alarm.
 USER_CODES = (10401, 10601)
 
+T0 = datetime.datetime.now().astimezone()
 
-def faults():
+
+def _ts(d):
+    try:
+        return datetime.datetime.fromisoformat(d.get("ts") or "")
+    except Exception:
+        return None
+
+
+def fault_events(user):
+    """Fault lines logged after this watchdog started.
+
+    Selected by timestamp, not by line index. kobra-logger rewrites
+    events.jsonl in place once it passes 5 MB, keeping only the newest half -
+    that shifts every index, and an index-based baseline would then silently
+    swallow every later fault.
+
+    user=True returns the operator's own pause/stop (USER_CODES), user=False
+    the real faults with the device on/off chatter removed.
+    """
     out = []
     try:
-        for line in open(EVENTS, errors="replace"):
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            msg = d.get("msg") or ""
-            if d.get("kind") != "fault":
-                continue
-            if any(n in msg for n in NOISE) or d.get("code") in USER_CODES:
-                continue
-            out.append(d)
+        with open(EVENTS, errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("kind") != "fault":
+                    continue
+                ts = _ts(d)
+                if ts is None or ts <= T0:
+                    continue
+                if (d.get("code") in USER_CODES) != user:
+                    continue
+                if not user and any(n in (d.get("msg") or "") for n in NOISE):
+                    continue
+                out.append((ts, d))
     except FileNotFoundError:
         pass
     return out
 
 
+def operator_acted_within(now_dt, seconds):
+    evs = fault_events(user=True)
+    return bool(evs) and (now_dt - evs[-1][0]).total_seconds() <= seconds
+
+
 t0 = time.time()
-base = len(faults())
 printing_since = None
-last_layer, last_layer_at = 0, t0
-log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%.0fm"
-    % (a.label, a.job or "?", a.init_max, a.l1_max, a.stall_max))
+last_layer, last_layer_at, last_total = 0, t0, 0
+op_paused = False
+l1_shots, l1_mailed = [], False
+log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%.0fm shots=%d"
+    % (a.label, a.job or "?", a.init_max, a.l1_max, a.stall_max, a.l1_shots))
 
 while True:
     printer, state, layer, total = parse(status())
     now = time.time()
+    now_dt = datetime.datetime.now().astimezone()
 
-    new = faults()[base:]
-    if new:
-        alert("Kobra: Fehler beim %s-Druck (Schicht %d/%d)" % (a.label, layer, total),
-              "Der Drucker hat einen Fehler gemeldet:\n\n" +
-              "\n".join(json.dumps(f, ensure_ascii=False) for f in new))
-        sys.exit(1)
-
-    if state == "paused":
-        alert("Kobra: %s-Druck pausiert (Schicht %d/%d)" % (a.label, layer, total),
-              "Der Drucker hat sich selbst pausiert.")
-        sys.exit(1)
-
+    # `kobra status` drops the job/layer block the moment the printer goes free,
+    # and yields nothing parseable when the query errors or times out. So layer
+    # and total read 0 for reasons that have nothing to do with the print, and
+    # every decision below must use the last values seen while the job was live.
+    if total:
+        last_total = total
     if layer > last_layer:
         last_layer, last_layer_at = layer, now
         if printing_since is None:
             printing_since = now
             log("layer 1 started after %.1f min" % ((now - t0) / 60))
 
-    if printer == "free" and now - t0 > 120:
-        if total and layer >= total - 1:
-            log("print finished after %.1f min (layer %d/%d)" % ((now - t0) / 60, layer, total))
+    if a.l1_shots and last_layer == 1 and len(l1_shots) < a.l1_shots:
+        s = snapshot("l1")
+        if s:
+            l1_shots.append(s)
+
+    if l1_shots and last_layer >= 2 and not l1_mailed:
+        l1_mailed = True
+        send_mail("Kobra: %s - erste Schicht, %d Aufnahmen"
+                  % (a.label, len(l1_shots)),
+                  "Aufnahmen waehrend der ersten Schicht, zur Beurteilung der "
+                  "Bettanhaftung.\n\nAchtung: die Kammerkamera blickt flach ueber "
+                  "das Bett und neigt zur Ueberbelichtung - eine erste Schicht ist "
+                  "darauf oft nicht zu beurteilen. Das Teil selbst bleibt der "
+                  "Massstab.\n\n" + status(),
+                  l1_shots)
+
+    new = fault_events(user=False)
+    if new:
+        alert("Kobra: Fehler beim %s-Druck (Schicht %d/%d)"
+              % (a.label, last_layer, last_total),
+              "Der Drucker hat einen Fehler gemeldet:\n\n" +
+              "\n".join(json.dumps(d, ensure_ascii=False) for _, d in new))
+        sys.exit(1)
+
+    if state == "paused":
+        # Decide once on entry and latch. A long operator pause stops
+        # re-broadcasting its reason, so re-deciding every poll would start
+        # alerting partway through one.
+        if not op_paused:
+            if operator_acted_within(now_dt, 3 * a.poll + 60):
+                log("paused by the operator at layer %d/%d - watching on, no mail"
+                    % (last_layer, last_total))
+                op_paused = True
+            else:
+                alert("Kobra: %s-Druck pausiert (Schicht %d/%d)"
+                      % (a.label, last_layer, last_total),
+                      "Der Drucker hat sich selbst pausiert.")
+                sys.exit(1)
+        # Keep watching across the pause instead of exiting, or everything after
+        # the resume runs unmonitored. Hold the stall timer too - the layer
+        # counter cannot advance while the head is parked.
+        last_layer_at = now
+        time.sleep(a.poll)
+        continue
+    op_paused = False
+
+    # last_total gates this: without it, starting the watchdog before the print
+    # (slicing plus upload easily exceeds the grace period) mails "ended early"
+    # for a job that has not begun. A printer that never starts at all is caught
+    # by the init deadline below instead.
+    if printer == "free" and last_total and now - t0 > 120:
+        if operator_acted_within(now_dt, 3 * a.poll + 60):
+            log("stopped by the operator at layer %d/%d - no mail"
+                % (last_layer, last_total))
             sys.exit(0)
-        alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)" % (a.label, layer, total),
+        if last_layer >= last_total - 1:
+            log("print finished after %.1f min (layer %d/%d)"
+                % ((now - t0) / 60, last_layer, last_total))
+            sys.exit(0)
+        alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
+              % (a.label, last_layer, last_total),
               "Der Drucker ist wieder frei, obwohl der Druck noch nicht fertig war.")
         sys.exit(1)
 
     if printing_since is None and now - t0 > INIT_MAX:
         alert("Kobra: %s - Initialisierung dauert zu lange" % a.label,
               "Nach %.0f Minuten laeuft immer noch kein Druck (Bed-Mesh/Aufheizen haengt?).\n"
-              "printer=%s state=%s layer=%d" % (a.init_max, printer, state, layer))
+              "printer=%s state=%s layer=%d" % (a.init_max, printer, state, last_layer))
         sys.exit(1)
 
-    if printing_since is not None and layer < 2 and now - printing_since > L1_MAX:
+    if printing_since is not None and last_layer < 2 and now - printing_since > L1_MAX:
         alert("Kobra: %s - erste Schicht dauert zu lange" % a.label,
               "Die erste Schicht laeuft seit %.0f Minuten." % a.l1_max)
         sys.exit(1)
 
-    if layer >= 2 and now - last_layer_at > STALL_MAX:
-        alert("Kobra: %s - Schichtzaehler steht (Schicht %d/%d)" % (a.label, layer, total),
+    if last_layer >= 2 and now - last_layer_at > STALL_MAX:
+        alert("Kobra: %s - Schichtzaehler steht (Schicht %d/%d)"
+              % (a.label, last_layer, last_total),
               "Seit %.0f Minuten keine neue Schicht - der Druck haengt vermutlich."
               % ((now - last_layer_at) / 60))
         sys.exit(1)
