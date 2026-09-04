@@ -173,6 +173,14 @@ def build_process(args, workdir):
     if not args.brim:
         d["brim_type"] = "no_brim"
         d["brim_width"] = "0"
+    if args.walls is not None:
+        # `is not None`, nicht Truthiness: --walls 0 ist gueltig (gar keine
+        # Perimeter, fuer Duennwand-/Infill-Tests) und wuerde sonst still
+        # als "nicht gesetzt" durchfallen - dieselbe Falle wie --timelapse 0.
+        # Perimeter statt Infill in duennen Waenden. Der Slicer legt nur so
+        # viele Schleifen wie hineinpassen, ein hoher Wert macht den
+        # Querschnitt also voll, statt ihn zu ueberfuellen.
+        d["wall_loops"] = str(args.walls)
     d["skirt_loops"] = str(args.skirt)
     # Without this the slicer falls back to "Engineering Plate", whose
     # eng_plate_temp is 0 - the bed never heats and the part detaches
@@ -231,6 +239,7 @@ def gcode_info(path):
         "layer_height": "layer_height",
         "brim_type": "brim_type",
         "skirt_loops": "skirt_loops",
+        "wall_loops": "wall_loops",
         "outer_wall_speed": "outer_wall_speed",
         "nozzle_temperature": "nozzle_temp",
         "hot_plate_temp": "bed_temp",
@@ -279,6 +288,13 @@ def main():
                          "calibrated 2026-08-17: 0 smears and clogs the "
                          "purge, 0.35 will not adhere). Also shifts the "
                          "hardcoded purge line.")
+    ap.add_argument("--walls", type=int, default=None, metavar="N",
+                    help="perimeter loops per side (profile default 2). A thin "
+                         "wall the loops do not fill keeps a sliver of sparse "
+                         "infill in the middle, which pushes the surface around "
+                         "and shows on the outside; raise this until the loops "
+                         "fill the section and no infill is left. A 2.5 mm band "
+                         "at 0.42 mm line width needs 3 per side.")
     ap.add_argument("--brim", action="store_true", help="keep the brim")
     ap.add_argument("--skirt", type=int, default=0, help="skirt loops")
     ap.add_argument("--no-orient", action="store_true",
@@ -312,6 +328,8 @@ def main():
                     help="timelapse_type: 0 off, 1 smooth, 2 traditional")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     args = ap.parse_args()
+    if args.walls is not None and args.walls < 0:
+        ap.error("--walls must be >= 0")
 
     stl = os.path.abspath(os.path.expanduser(args.stl))
     if not os.path.exists(stl):
@@ -375,6 +393,7 @@ def main():
         info["slow_overhangs"] = not args.fast_overhangs
         info["purge_z_shifted"] = purge_moves
         info["first_layer_width"] = args.first_layer_width
+        info["walls"] = args.walls
 
         if args.json:
             print(json.dumps(info, indent=2))
@@ -388,6 +407,9 @@ def main():
                   % (info.get("outer_wall_speed", "?"), len(capped)))
             print("  brim       %s   skirt %s" % (info.get("brim_type", "?"),
                                                   info.get("skirt_loops", "?")))
+            print("  walls      %s per side%s"
+                  % (info.get("wall_loops", "?"),
+                     "" if info["walls"] is None else " (set by --walls)"))
             print("  temps      nozzle %s  bed %s"
                   % (info.get("nozzle_temp", "?"), info.get("bed_temp", "?")))
             print("  filament profile: %s" % info["filament_profile"])
