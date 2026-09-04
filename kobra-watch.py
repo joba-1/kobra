@@ -195,10 +195,10 @@ while True:
         send_mail("Kobra: %s - erste Schicht, %d Aufnahmen"
                   % (a.label, len(l1_shots)),
                   "Aufnahmen waehrend der ersten Schicht, zur Beurteilung der "
-                  "Bettanhaftung.\n\nAchtung: die Kammerkamera blickt flach ueber "
-                  "das Bett und neigt zur Ueberbelichtung - eine erste Schicht ist "
-                  "darauf oft nicht zu beurteilen. Das Teil selbst bleibt der "
-                  "Massstab.\n\n" + status(),
+                  "Bettanhaftung.\n\nEinzelne Bilder sind ueberbelichtet, weil der "
+                  "Druckkopf direkt vor der Linse steht - deshalb mehrere: eine "
+                  "Aufnahme trifft ihn normalerweise nicht. Das Teil in der Hand "
+                  "bleibt trotzdem der Massstab.\n\n" + status(),
                   l1_shots)
 
     new = fault_events(user=False)
