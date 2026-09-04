@@ -155,9 +155,32 @@ def fault_events(user):
     return out
 
 
+# A 用户发起 code close behind a real fault is the printer reacting to it.
+FAULT_ECHO_S = 15
+
+
 def operator_acted_within(now_dt, seconds):
-    evs = fault_events(user=True)
-    return bool(evs) and (now_dt - evs[-1][0]).total_seconds() <= seconds
+    """True when the operator themselves paused or stopped, recently.
+
+    The firmware's 用户发起 ("user initiated") label cannot be taken at face
+    value. Measured across one day of events (2026-09-04): every one of five
+    10401 pauses arrived 5-6 s after a real fault (11519 tangled, 11518
+    stuck) - the printer's own reaction, not a person. All three 10601 stops
+    stood alone, and the one that could be confirmed was genuinely the
+    operator. So a user code that closely follows a real fault is discounted.
+
+    Without this, a self-pause the fault branch happened to miss (a filtered
+    or unparseable fault line) would be read as "the operator did it" and
+    pass in silence - the one outcome a watchdog must never produce.
+    """
+    user = fault_events(user=True)
+    if not user:
+        return False
+    ts = user[-1][0]
+    real = [r for r, _ in fault_events(user=False)]
+    if any(0 <= (ts - r).total_seconds() <= FAULT_ECHO_S for r in real):
+        return False
+    return (now_dt - ts).total_seconds() <= seconds
 
 
 t0 = time.time()
