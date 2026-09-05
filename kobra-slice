@@ -2,7 +2,7 @@
 """Slice an STL to gcode headlessly with AnycubicSlicerNext.
 
     kobra-slice model.stl [-o out.gcode] [--layer 0.2] [--max-speed 60]
-                 [--filament PETG] [--brim] [--skirt N] [--json]
+                 [--filament PETG] [--temp 230] [--brim] [--skirt N] [--json]
 
 Runs the slicer inside the ubuntu-nvidia distrobox, applying settings by
 patching a copy of a profile JSON (the CLI has no per-setting flags).
@@ -90,6 +90,48 @@ def write_profile(d, workdir, tag):
     out = os.path.join(workdir, tag + ".json")
     json.dump(d, open(out, "w"), indent=1)
     return out
+
+
+def profile_int(v):
+    """First element of a profile value as an int, or None if unusable."""
+    try:
+        return int(float(v[0] if isinstance(v, list) else v))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def set_nozzle_temp(d, temp):
+    """Override the filament profile's nozzle temperature.
+
+    Steady state AND first layer, or layer 1 would quietly keep the profile
+    value. Written as one-element lists because every filament setting is
+    stored per extruder and a bare string is rejected.
+
+    Anycubic profiles carry _HS and _BRASS twins of all four keys, which the
+    GUI picks between by nozzle_type. Measured 2026-09-05: the CLI does not
+    read them. "Anycubic PLA @Anycubic Kobra S1 0.4 nozzle" has
+    nozzle_temperature_HS 220 and the machine profile in use says
+    hardened_steel, yet an overlay setting the plain key to 235 produced
+    "G9111 extruderTemp=235" and the printer ran 235. They are overwritten
+    anyway so that the override cannot be undercut should a later build start
+    consulting them.
+
+    The ranges are widened when the new value falls outside them. Whether any
+    build enforces the range is unknown - this is precautionary, and cheap.
+    It is not about the GUI: this profile is a copy in the workdir and is
+    deleted with it.
+    """
+    t = str(temp)
+    for base in ("nozzle_temperature", "nozzle_temperature_initial_layer"):
+        for k in (base, base + "_HS", base + "_BRASS"):
+            if k == base or k in d:
+                d[k] = [t]
+    for base in ("nozzle_temperature_range_low", "nozzle_temperature_range_high"):
+        too_narrow = temp.__lt__ if base.endswith("_low") else temp.__gt__
+        for k in (base, base + "_HS", base + "_BRASS"):
+            cur = profile_int(d[k]) if k in d else None
+            if cur is not None and too_narrow(cur):
+                d[k] = [t]
 
 
 PURGE_Z_RE = re.compile(r"^(G1 Z)(\.?\d*\.?\d+)( F\d+)?", re.M)
@@ -295,6 +337,13 @@ def main():
                          "and shows on the outside; raise this until the loops "
                          "fill the section and no infill is left. A 2.5 mm band "
                          "at 0.42 mm line width needs 3 per side.")
+    ap.add_argument("--temp", type=int, default=None, metavar="C",
+                    help="nozzle temperature in C for the whole print, first "
+                         "layer included (default: whatever the filament "
+                         "profile says). Lower it when extrusion fades over "
+                         "the course of a print while the first layers were "
+                         "fine - too much heat softens the filament above the "
+                         "melt zone and the feeder loses its grip.")
     ap.add_argument("--brim", action="store_true", help="keep the brim")
     ap.add_argument("--skirt", type=int, default=0, help="skirt loops")
     ap.add_argument("--no-orient", action="store_true",
@@ -330,6 +379,8 @@ def main():
     args = ap.parse_args()
     if args.walls is not None and args.walls < 0:
         ap.error("--walls must be >= 0")
+    if args.temp is not None and not 150 <= args.temp <= 300:
+        ap.error("--temp must be between 150 and 300")
 
     stl = os.path.abspath(os.path.expanduser(args.stl))
     if not os.path.exists(stl):
@@ -361,8 +412,10 @@ def main():
 
         base_proc, proc, capped = build_process(args, workdir)
         fil_src = find_profile("filament", args.filament)
-        filament = write_profile(resolve_profile(fil_src, "filament"),
-                                 workdir, "filament")
+        fil_d = resolve_profile(fil_src, "filament")
+        if args.temp is not None:
+            set_nozzle_temp(fil_d, args.temp)
+        filament = write_profile(fil_d, workdir, "filament")
 
         cmd = ("AnycubicSlicerNext --ensure-on-bed "
                + ("--arrange 0 " if args.no_arrange else "--arrange 1 ")
@@ -394,6 +447,22 @@ def main():
         info["purge_z_shifted"] = purge_moves
         info["first_layer_width"] = args.first_layer_width
         info["walls"] = args.walls
+        info["temp"] = args.temp
+        # nozzle_temp is read back out of the finished gcode, so comparing it
+        # against the request is a real check, not a restatement. The whole
+        # tool works by patching undocumented profile JSON; a renamed key
+        # after a slicer update would otherwise print the requested value
+        # next to a claim that it was applied, and the resulting bad print
+        # gets blamed on the filament.
+        info["temp_applied"] = (None if args.temp is None
+                                else profile_int(info.get("nozzle_temp")) == args.temp)
+
+        if info["temp_applied"] is False:
+            # stderr, so --json consumers see it too and a script that only
+            # reads stdout still gets valid JSON.
+            print("kobra-slice: WARNUNG: --temp %d angefordert, im gcode "
+                  "steht %s - der Slicer hat die Vorgabe nicht uebernommen"
+                  % (args.temp, info.get("nozzle_temp", "?")), file=sys.stderr)
 
         if args.json:
             print(json.dumps(info, indent=2))
@@ -410,8 +479,11 @@ def main():
             print("  walls      %s per side%s"
                   % (info.get("wall_loops", "?"),
                      "" if info["walls"] is None else " (set by --walls)"))
-            print("  temps      nozzle %s  bed %s"
-                  % (info.get("nozzle_temp", "?"), info.get("bed_temp", "?")))
+            print("  temps      nozzle %s  bed %s%s"
+                  % (info.get("nozzle_temp", "?"), info.get("bed_temp", "?"),
+                     "" if info["temp"] is None
+                     else "  (nozzle set by --temp)" if info["temp_applied"]
+                     else "  <- --temp %d NICHT uebernommen" % info["temp"]))
             print("  filament profile: %s" % info["filament_profile"])
             print("  machine profile:  %s  (z_offset %s)"
                   % (info["machine_profile"], info["z_offset"]))
