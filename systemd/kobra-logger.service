@@ -1,0 +1,14 @@
+[Unit]
+Description=Kobra S1 persistent event logger (state changes + fault/reason broadcasts)
+Documentation=http://job4:8000/wiki/KobraLanControl
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/joachim/bin/kobra-logger
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

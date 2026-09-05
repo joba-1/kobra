@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""Kobra S1 LAN control over the printer's own MQTT broker (no cloud)."""
+import socket, ssl, struct, time, json, os, uuid, sys, subprocess, textwrap
+import urllib.request, urllib.error
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except AttributeError:
+    pass
+
+CFG = os.path.expanduser("~/.config/kobra")
+conn = json.load(open(CFG + "/conn.json"))
+HOST = conn["ip"]; PORT = 9883
+USER = conn["username"].encode(); PASS = conn["password"].encode()
+D = conn["deviceId"]; M = str(conn["modeId"])
+BASE = "anycubic/anycubicCloud/v1"
+STREAM_URL = "http://%s:18088/flv" % HOST
+PUB = BASE + "/printer/public/" + M + "/" + D + "/"
+CMD = BASE + "/web/printer/" + M + "/" + D + "/"
+
+
+def enc(b):
+    return struct.pack("!H", len(b)) + b
+
+
+def vlen(n):
+    o = b""
+    while True:
+        b = n % 128
+        n //= 128
+        o += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return o
+
+
+def rl(s):
+    m = 1
+    v = 0
+    while True:
+        b = s.recv(1)[0]
+        v += (b & 127) * m
+        m *= 128
+        if not b & 128:
+            return v
+
+
+def connect():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(CFG + "/client.crt", CFG + "/client.key")
+    s = ctx.wrap_socket(socket.create_connection((HOST, PORT), timeout=15))
+    cid = ("kobra-%s" % uuid.uuid4().hex[:8]).encode()
+    pk = enc(b"MQTT") + bytes([4, 0xC2]) + struct.pack("!H", 60) + enc(cid) + enc(USER) + enc(PASS)
+    s.send(bytes([0x10]) + vlen(len(pk)) + pk)
+    r = s.recv(4)
+    if len(r) < 4 or r[3] != 0:
+        sys.exit("MQTT connect refused rc=%s" % (r[3] if len(r) > 3 else "?"))
+    sub = struct.pack("!H", 1) + enc((PUB + "#").encode()) + bytes([0])
+    s.send(bytes([0x82]) + vlen(len(sub)) + sub)
+    s.recv(5)
+    return s
+
+
+def send(s, typ, action="query", data=None):
+    body = json.dumps({"type": typ, "action": action,
+                       "timestamp": int(time.time() * 1000),
+                       "msgid": str(uuid.uuid4()), "data": data}).encode()
+    pub = enc((CMD + typ).encode()) + body
+    s.send(bytes([0x30]) + vlen(len(pub)) + pub)
+
+
+def read(s, timeout):
+    s.settimeout(timeout)
+    try:
+        h = s.recv(1)
+        if not h:
+            return None
+        if h[0] >> 4 != 3:
+            n = rl(s)
+            if n:
+                s.recv(n)
+            return ("", None)
+        n = rl(s)
+        b = b""
+        while len(b) < n:
+            c = s.recv(n - len(b))
+            if not c:
+                break
+            b += c
+        tl = struct.unpack("!H", b[:2])[0]
+        top = b[2:2 + tl].decode("utf8", "replace").replace(PUB, "")
+        try:
+            return (top, json.loads(b[2 + tl:].decode()))
+        except Exception:
+            return (top, None)
+    except socket.timeout:
+        return ("", None)
+
+
+def fmt(d):
+    t = d.get("temp", {})
+    out = "printer: %s   nozzle %s/%s C   bed %s/%s C" % (
+        d.get("state"),
+        t.get("curr_nozzle_temp"), t.get("target_nozzle_temp"),
+        t.get("curr_hotbed_temp"), t.get("target_hotbed_temp"))
+    pr = d.get("project")
+    if pr:
+        rt = pr.get("remain_time") or 0
+        out += "\n  job:   %s" % pr.get("filename")
+        out += "\n  state: %s   layer %s/%s   %s%%   remain %dh%02dm" % (
+            pr.get("state"), pr.get("curr_layer"), pr.get("total_layers"),
+            pr.get("progress"), rt // 60, rt % 60)
+    return out
+
+
+CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
+# Paired with kobra-logger's POLL_S (currently 2.0) + CACHE_FLUSH_S (1.0) -
+# keep a comfortable margin over their sum or this cache path rarely fires.
+# No shared source of truth (each tool here is self-contained), so this
+# comment is the only thing keeping them paired - check kobra-logger's
+# POLL_S/CACHE_FLUSH_S before changing this.
+STALE_S = 5.0
+
+
+def _load_cache():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _live_status():
+    s = connect()
+    send(s, "info")
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 6)
+        if r and r[0] == "info/report" and r[1]:
+            print(fmt(r[1]["data"]))
+            return
+    sys.exit("no reply from printer")
+
+
+def cmd_status():
+    """kobra status [topic] - one-line summary: state, temperatures, job, ETA.
+
+    With no topic: served from the cache kobra-logger keeps warm
+    (~/.config/kobra/last_seen.json) whenever it is fresher than 5s.
+    kobra-logger actively polls "info" every 2s to keep this cache fresh -
+    the printer does NOT push info/report spontaneously on its own, so
+    without that poll loop this cache would go stale (verified empirically:
+    40+s stale with nothing querying it) and this fast path would rarely
+    fire. Falls back to a live query (the old behaviour) if the cache is
+    missing or stale, e.g. kobra-logger is not running.
+
+    With a topic (matched case-insensitively as a substring against either
+    the raw MQTT topic or the message's own "type", e.g. "multicolorbox",
+    "print", "tempature" - the same type names `kobra raw` uses): dump
+    whatever kobra-logger last saw for each matching topic, with its age.
+    A generic read-only window into anything the printer broadcasts, not
+    just what kobra has a dedicated formatter for.
+    """
+    topic_arg = sys.argv[2] if len(sys.argv) > 2 else None
+    cache = _load_cache()
+
+    if topic_arg:
+        needle = topic_arg.lower()
+        matches = {k: v for k, v in cache.items()
+                   if needle in k.lower()
+                   or needle in str((v.get("msg") or {}).get("type") or "").lower()}
+        if not matches:
+            sys.exit("nothing cached for topic %r yet - kobra-logger running? "
+                      "(systemctl --user status kobra-logger) or try "
+                      "'kobra raw <type>' for a live query" % topic_arg)
+        for k, v in sorted(matches.items()):
+            print("--- %s (age %.1fs) ---" % (k, time.time() - v["ts"]))
+            print(json.dumps(v["msg"], indent=2))
+        return
+
+    entry = cache.get("info/report")
+    if entry:
+        data = (entry.get("msg") or {}).get("data")
+        if data and time.time() - entry["ts"] <= STALE_S:
+            print(fmt(data))
+            return
+    _live_status()
+
+
+def cmd_watch():
+    """kobra watch - live view; only prints when something actually CHANGES.
+
+    The printer pushes temperatures every ~0.5 s; echoing each one buries the
+    events that matter. So temperatures are reported only when they move by a
+    meaningful step or a target changes, and repeated identical states are
+    collapsed.
+    """
+    step = float(sys.argv[2]) if len(sys.argv) > 2 else 5.0
+    s = connect()
+    send(s, "info")
+    last_ping = time.time()
+    _seen_state = {}          # what we last told the user
+    print("watching (only changes; temp step %g C) ..." % step)
+
+    def changed(key, value):
+        if _seen_state.get(key) == value:
+            return False
+        _seen_state[key] = value
+        return True
+
+    while True:
+        r = read(s, 30)
+        if r is None:
+            break
+        top, msg = r
+        if msg and top:
+            d = msg.get("data") or {}
+            ts = time.strftime("%H:%M:%S")
+
+            if top.startswith("tempature") or top == "info/report":
+                t = d.get("temp") if top == "info/report" else d
+                if t:
+                    n, tn = t.get("curr_nozzle_temp"), t.get("target_nozzle_temp")
+                    b, tb = t.get("curr_hotbed_temp"), t.get("target_hotbed_temp")
+                    # quantise the live values so slow drift is not spam
+                    key = (round((n or 0) / step), round((b or 0) / step), tn, tb)
+                    if changed("temp", key):
+                        print("%s nozzle %s/%s  bed %s/%s"
+                              % (ts, n, tn, b, tb))
+
+            if top == "info/report":
+                pr = d.get("project") or {}
+                key = (d.get("state"), pr.get("state"), pr.get("curr_layer"))
+                if changed("job", key):
+                    if pr:
+                        rt = pr.get("remain_time") or 0
+                        print("%s %s | layer %s/%s  %s%%  remain %dh%02dm"
+                              % (ts, pr.get("state"), pr.get("curr_layer"),
+                                 pr.get("total_layers"), pr.get("progress"),
+                                 rt // 60, rt % 60))
+                    else:
+                        print("%s printer %s" % (ts, d.get("state")))
+
+            elif top.startswith("print/"):
+                pause = d.get("pause")
+                key = (msg.get("action"), msg.get("state"),
+                       d.get("curr_layer"), msg.get("code"))
+                if changed("print", key):
+                    note = ""
+                    if msg.get("code") not in (None, 200):
+                        note = "  <<< code=%s %s" % (msg.get("code"),
+                                                     msg.get("msg"))
+                    elif msg.get("msg") not in (None, "", "done"):
+                        note = "  %s" % msg.get("msg")
+                    print("%s PRINT %s %s  layer %s/%s%s"
+                          % (ts, msg.get("action"), msg.get("state"),
+                             d.get("curr_layer"), d.get("total_layers"), note))
+                    if pause:
+                        print("     paused (pause=%s)" % pause)
+
+            elif top and msg.get("type"):
+                # everything else: only when it changes, and never for the
+                # routine keepalive chatter
+                key = (msg.get("type"), msg.get("action"), msg.get("state"),
+                       msg.get("code"))
+                if changed("other:" + str(msg.get("type")), key):
+                    extra = ""
+                    if msg.get("code") not in (None, 200):
+                        extra = "  <<< code=%s %s" % (msg.get("code"),
+                                                      msg.get("msg"))
+                    print("%s %s/%s%s" % (ts, msg.get("type"),
+                                          msg.get("action"), extra))
+
+        if time.time() - last_ping > 25:
+            s.send(bytes([0xC0, 0x00]))
+            last_ping = time.time()
+
+
+def cmd_slots():
+    """kobra slots - what the ACE reports per slot: material and colour."""
+    s = connect()
+    send(s, "multiColorBox", "getInfo")
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 6)
+        if r and r[0].startswith("multiColorBox") and r[1]:
+            for box in r[1]["data"]["multi_color_box"]:
+                dry = box.get("drying_status", {})
+                dtxt = ("%sC, %ss left" % (dry.get("target_temp"), dry.get("remain_time"))
+                        if dry.get("status") else "off")
+                print("box %s  temp %sC  humidity %s  drying: %s" % (
+                    box["id"], box.get("temp"), box.get("humidity"), dtxt))
+                for sl in box["slots"]:
+                    # firmware indexes slots from 0; the GUI, the touch
+                    # screen and this tool all show 1-4.
+                    print("  slot %s: %-6s rgb%-18s (use --slot %s)" % (
+                        sl["index"] + 1, sl["type"],
+                        str(tuple(sl["color"])), sl["index"] + 1))
+            return
+    sys.exit("no reply")
+
+
+def cmd_raw():
+    """kobra raw <type> [action] [--data JSON] - send one MQTT request.
+
+    Escape hatch for anything without its own command. Prints every reply
+    that arrives. Note that many types answer code 200 while ignoring the
+    request, so check the effect, not the reply.
+    """
+    argv = sys.argv[2:]
+    data = None
+    if "--data" in argv:
+        i = argv.index("--data")
+        if i + 1 >= len(argv):
+            sys.exit("--data needs a JSON argument")
+        try:
+            data = json.loads(argv[i + 1])
+        except ValueError as e:
+            sys.exit("--data is not valid JSON: %s" % e)
+        del argv[i:i + 2]
+    if not argv:
+        sys.exit("usage: kobra raw <type> [action] [--data JSON]")
+    typ = argv[0]
+    action = argv[1] if len(argv) > 1 else "query"
+    s = connect()
+    send(s, typ, action, data)
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        r = read(s, 5)
+        if r and r[1] and r[0] != "response":
+            print(r[0], "->", json.dumps(r[1], indent=2, ensure_ascii=False))
+
+
+def camera_is_on(timeout=2.0, tries=3):
+    """Best guess at whether the camera is streaming - never trust it blindly.
+
+    There is no MQTT query for this - `peripherie` only reports that a camera
+    exists, and `video` ignores an action of `query`. All we have is the FLV
+    endpoint: while streaming it answers with HTTP headers, and while off it
+    accepts the connection and sends nothing at all.
+
+    That signal is one-sided. Headers mean the camera really is on, but silence
+    only means *this* connection was not served: with a player attached and
+    reconnecting, the endpoint starves new clients for a minute at a time while
+    the camera is quite happily streaming. So a miss is retried, and even then
+    a False is only "probably off".
+
+    Because of that, no command that *changes* the camera may be gated on this
+    - startCapture and stopCapture are idempotent, so they are always sent. It
+    is used only where a wrong answer is harmless: reporting status, and
+    deciding whether to switch the camera back off afterwards.
+    """
+    for i in range(tries):
+        if i:
+            time.sleep(1)
+        try:
+            with urllib.request.urlopen(STREAM_URL, timeout=timeout) as r:
+                if r.status == 200:
+                    return True
+        except (urllib.error.URLError, socket.timeout, OSError):
+            pass
+    return False
+
+
+def with_camera(fn):
+    """Run fn() with the camera on, then restore the previous state.
+
+    If it was already on (e.g. somebody is watching in the slicer) it is left
+    on afterwards, and the keyframe wait is skipped since the stream is
+    already running.
+
+    startCapture is sent either way. It is idempotent, and camera_is_on() is
+    not reliable enough to skip it on - guessing "already on" wrongly used to
+    mean the frame grab ran against a camera that was never started.
+    """
+    was_on = camera_is_on()
+    st = _video("startCapture")
+    if st not in ("initSuccess", "pushing"):
+        sys.exit("could not start the camera (state: %s)" % st)
+    if not was_on:
+        time.sleep(2)  # let the encoder emit a keyframe
+    try:
+        return fn()
+    finally:
+        if not was_on:
+            _video("stopCapture")
+
+
+def _video(action):
+    """startCapture / stopCapture; returns the reported state."""
+    s = connect()
+    send(s, "video", action)
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        r = read(s, 6)
+        if r and r[0].startswith("video/") and r[1]:
+            return r[1].get("state")
+    return None
+
+
+def cmd_camera():
+    """kobra camera [status|on|off] - show or switch the chamber camera."""
+    want = sys.argv[2] if len(sys.argv) > 2 else "status"
+    if want not in ("on", "off", "status"):
+        sys.exit("usage: kobra camera [status|on|off]")
+
+    if want == "status":
+        print("camera is %s" % ("on" if camera_is_on() else "off"))
+        return
+
+    # Sent unconditionally: both actions are idempotent, and skipping them on a
+    # camera_is_on() guess used to turn `camera on` into a no-op that reported
+    # success while the camera stayed dark (and `camera off` into one that left
+    # it running).
+    action = "startCapture" if want == "on" else "stopCapture"
+    st = _video(action)
+    if st is None:
+        sys.exit("no reply to %s" % action)
+    print("camera %s (%s)" % (want, st))
+
+
+def cmd_stream():
+    """kobra stream - print the stream URL, starting the camera if off."""
+    was_on = camera_is_on()
+    # startCapture goes out either way - see with_camera(). Believing "already
+    # on" was how this command came to hand out a URL to a camera that was off.
+    st = _video("startCapture")
+    if st not in ("initSuccess", "pushing"):
+        sys.exit("could not start the camera (state: %s)" % st)
+    if was_on:
+        print("# camera was already on (someone may be watching)",
+              file=sys.stderr)
+    else:
+        print("# camera started - run 'kobra camera off' when done",
+              file=sys.stderr)
+    print(STREAM_URL)
+
+
+def cmd_snapshot():
+    """kobra snapshot [file.jpg] - grab one frame from the live stream.
+
+    Leaves the camera in whatever state it was in beforehand.
+    """
+    out = (sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("-")
+           else time.strftime("kobra-%Y%m%d-%H%M%S.jpg"))
+
+    def grab():
+        rc = subprocess.call(
+            ["ffmpeg", "-v", "error", "-y", "-i", STREAM_URL,
+             "-frames:v", "1", "-q:v", "2", out],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if rc != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
+            sys.exit("ffmpeg could not capture a frame")
+        print("%s (%d bytes)" % (out, os.path.getsize(out)))
+
+    with_camera(grab)
+
+
+SPEEDS = {"quiet": 1, "standard": 2, "sport": 3, "fast": 3, "ludicrous": 4}
+
+
+def cmd_speed():
+    """kobra speed [quiet|standard|sport|ludicrous] - show or set."""
+    if len(sys.argv) < 3:
+        s = connect()
+        send(s, "info")
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            r = read(s, 6)
+            if r and r[0] == "info/report" and r[1]:
+                m = r[1]["data"].get("print_speed_mode")
+                name = {v: k for k, v in SPEEDS.items() if k != "fast"}.get(m, "?")
+                print("print_speed_mode: %s (%s)" % (m, name))
+                return
+        sys.exit("no reply")
+
+    arg = sys.argv[2].lower()
+    mode = SPEEDS.get(arg)
+    if mode is None:
+        if arg.isdigit() and 1 <= int(arg) <= 4:
+            mode = int(arg)
+        else:
+            sys.exit("usage: kobra speed [quiet|standard|sport|ludicrous]")
+    s = connect()
+    send(s, "print", "update",
+         data={"taskid": "-1", "settings": {"print_speed_mode": mode}})
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 6)
+        if r and r[0].startswith("print/") and r[1]:
+            print("speed -> %s (%s)" % (mode, r[1].get("state")))
+            return
+    sys.exit("no confirmation received")
+
+
+FANS = {"part": "fan_speed_pct",
+        "aux": "aux_fan_speed_pct",
+        "box": "box_fan_level"}
+
+
+def cmd_fan():
+    """kobra fan [part|aux|box] [0-100] - show or set a fan.
+
+    Which fan is which matters more than the field names suggest. Confirmed
+    with the operator at the machine, 2026-09-05:
+
+      part   sits on the hotend and travels with it - it cools the bead being
+             laid down, not the part as a whole
+      aux    sits at the side and blows across the bed - this is the one that
+             cools a finished part and the plate
+      box    enclosure extraction, out through the filter
+
+    So for cooling down after a print, `aux` is the one to reach for. `part`
+    sounds like the obvious choice and is not.
+
+    Reading uses the `fan` type. **Writing does not**: `fan` ignores every
+    write action tried against it - set, update, control, setInfo, auto, each
+    checked by its effect rather than by the reply code, which is 200 either
+    way. Writes go through `print`/`update`, the same channel as the print
+    speed, with the usual {"taskid", "settings"} envelope.
+
+    Do not change fans during a print unless that is the intent: the gcode
+    sets them per layer, and the next layer change overwrites whatever was
+    set here.
+    """
+    if len(sys.argv) < 3:
+        s = connect()
+        send(s, "fan")
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            r = read(s, 6)
+            if r and r[0] == "fan/report" and r[1]:
+                d = r[1].get("data") or {}
+                for name, key in FANS.items():
+                    print("  %-5s %-20s %s" % (name, key, d.get(key, "?")))
+                return
+        sys.exit("no reply")
+
+    name = sys.argv[2].lower()
+    if name not in FANS:
+        sys.exit("usage: kobra fan [part|aux|box] [0-100]")
+    if len(sys.argv) < 4:
+        sys.exit("usage: kobra fan %s <0-100>" % name)
+    try:
+        val = int(sys.argv[3])
+    except ValueError:
+        sys.exit("fan value must be a whole number 0-100")
+    if not 0 <= val <= 100:
+        sys.exit("fan value must be between 0 and 100")
+
+    s = connect()
+    send(s, "print", "update",
+         data={"taskid": "-1", "settings": {FANS[name]: val}})
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 6)
+        if r and r[0] == "fan/report" and r[1]:
+            got = (r[1].get("data") or {}).get(FANS[name])
+            # The printer echoes the new value in a fan/auto report. Check it:
+            # print/update answers 200 for settings it silently drops.
+            if got == val:
+                print("%s fan -> %s" % (name, got))
+                return
+            sys.exit("printer reports %s = %s, not %s" % (FANS[name], got, val))
+    sys.exit("no confirmation received - check with: kobra fan")
+
+
+def _print_ctrl(action):
+    """pause / resume / stop - all take the same {"taskid": ...} payload."""
+    s = connect()
+    send(s, "print", action, data={"taskid": "-1"})
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        r = read(s, 6)
+        if r and r[0].startswith("print/") and r[1]:
+            m = r[1]
+            return m.get("state"), m.get("code"), m.get("msg")
+    return None, None, None
+
+
+def cmd_pause():
+    """kobra pause - park the head and hold; the plate stays reachable."""
+    st, code, msg = _print_ctrl("pause")
+    if st is None:
+        sys.exit("no reply to pause")
+    print("pause -> %s (code %s) %s" % (st, code, msg or ""))
+
+
+def cmd_resume():
+    """kobra resume - continue a paused print."""
+    st, code, msg = _print_ctrl("resume")
+    if st is None:
+        sys.exit("no reply to resume")
+    print("resume -> %s (code %s) %s" % (st, code, msg or ""))
+
+
+def cmd_stop():
+    """kobra stop --yes - cancel the running print (asks unless --yes)."""
+    if "--yes" not in sys.argv and "-y" not in sys.argv:
+        sys.stderr.write("This CANCELS the running print. Re-run with --yes to confirm.\n")
+        sys.exit(1)
+    st, code, msg = _print_ctrl("stop")
+    if st is None:
+        sys.exit("no reply to stop")
+    print("stop -> %s (code %s) %s" % (st, code, msg or ""))
+
+
+def cmd_why():
+    """kobra why - listen for the printer's own explanation of its state.
+
+    Fault reasons are only ever PUSHED, never queryable: status/workReport
+    returns data: null, and error/fod/aiDetect/alarm are ignored as types.
+    But the printer re-broadcasts the pause reason periodically, so just
+    subscribing catches it.
+    """
+    secs = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+    s = connect()
+    send(s, "info")
+    print("listening %ds for a reason (the printer re-broadcasts it) ..." % secs)
+    t0 = time.time()
+    last = t0
+    seen = False
+    while time.time() - t0 < secs:
+        r = read(s, 6)
+        if r and r[1]:
+            m = r[1]
+            code, msg = m.get("code"), m.get("msg")
+            # anything that is not a plain 200/done is worth showing
+            if code not in (None, 200) or (msg and msg not in ("", "done")):
+                d = m.get("data") or {}
+                print("%s  %s/%s  state=%s code=%s  %s" % (
+                    time.strftime("%H:%M:%S"), m.get("type"), m.get("action"),
+                    m.get("state"), code, msg))
+                if d.get("curr_layer") is not None:
+                    print("     layer %s/%s" % (d.get("curr_layer"),
+                                                d.get("total_layers")))
+                seen = True
+                if m.get("type") == "print":
+                    return
+        if time.time() - last > 25:
+            s.send(bytes([0xC0, 0x00]))
+            last = time.time()
+    if not seen:
+        print("nothing reported - printer is not complaining")
+
+
+EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+
+
+def _read_events():
+    if not os.path.exists(EVENTS):
+        return []
+    with open(EVENTS) as f:
+        return f.readlines()
+
+
+def _fmt_event(rec):
+    bits = "%s  %-5s %s/%s printer=%s job=%s code=%s  %s" % (
+        rec.get("ts", "?"), rec.get("kind", "?"), rec.get("type"),
+        rec.get("action"), rec.get("printer_state"), rec.get("job_state"),
+        rec.get("code"), rec.get("msg") or "")
+    if rec.get("layer") is not None:
+        bits += "\n     layer %s/%s" % (rec.get("layer"), rec.get("total_layers"))
+    return bits
+
+
+def cmd_log():
+    """kobra log [N] - show the last N persistent-logger events (default 20).
+
+    Reads ~/.config/kobra/events.jsonl, written continuously by the
+    kobra-logger service (systemctl --user status kobra-logger) so state
+    changes and fault/reason broadcasts are captured even when nothing was
+    watching live - unlike `kobra why`, which only listens for a short window
+    you have to be running at the right time.
+    """
+    try:
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+    except ValueError:
+        sys.exit("N must be a number")
+    lines = _read_events()
+    if not lines:
+        sys.exit("no events logged yet - is kobra-logger running? "
+                  "(systemctl --user status kobra-logger)")
+    for line in (lines[-n:] if n > 0 else []):
+        try:
+            print(_fmt_event(json.loads(line)))
+        except Exception:
+            pass
+
+
+def cmd_lasterror():
+    """kobra last-error - most recent fault/reason line from the persistent log.
+
+    Unlike `kobra why`, which only listens live for a short window, this
+    reads history recorded continuously by the kobra-logger service - so it
+    also answers for pauses/faults that happened before you started asking.
+    """
+    lines = _read_events()
+    for line in reversed(lines):
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("kind") == "fault":
+            print(_fmt_event(rec))
+            return
+    sys.exit("no fault recorded in the log "
+             "(systemctl --user status kobra-logger to check it's running)")
+
+
+def _hex_to_rgb(v):
+    v = v.strip().lstrip("#")
+    if len(v) != 6:
+        sys.exit("colour must be a 6-digit hex like 5CE003")
+    try:
+        return [int(v[i:i + 2], 16) for i in (0, 2, 4)]
+    except ValueError:
+        sys.exit("colour must be a 6-digit hex like 5CE003")
+
+
+def cmd_setslot():
+    """kobra setslot <1-4> [#RRGGBB] [MATERIAL] - tell the ACE what is loaded.
+
+    Update what the ACE reports for a slot - the colour shown on the printer
+    panel and in the slicer, and the material type. Use after swapping a spool.
+    """
+    if len(sys.argv) < 3:
+        sys.exit("usage: kobra setslot <1-4> [#RRGGBB] [MATERIAL]")
+    try:
+        slot = int(sys.argv[2])
+    except ValueError:
+        sys.exit("slot must be 1-4")
+    if not 1 <= slot <= 4:
+        sys.exit("slot must be 1-4 (left to right)")
+    idx = slot - 1                       # firmware indexes from 0
+
+    colour = material = None
+    for a in sys.argv[3:]:
+        if a.lstrip("#")[:1].isalnum() and len(a.lstrip("#")) == 6 and \
+                all(c in "0123456789abcdefABCDEF" for c in a.lstrip("#")):
+            colour = _hex_to_rgb(a)
+        else:
+            material = a
+    if colour is None and material is None:
+        sys.exit("give a colour (#RRGGBB) and/or a material (e.g. PETG)")
+
+    s = connect()
+    send(s, "multiColorBox", "getInfo")
+    cur = None
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 5)
+        if r and r[0].startswith("multiColorBox") and r[1]:
+            for sl in r[1]["data"]["multi_color_box"][0]["slots"]:
+                if sl.get("index") == idx:
+                    cur = sl
+            break
+    if cur is None:
+        sys.exit("could not read slot %d" % slot)
+
+    colour = colour or list(cur["color"])[:3]
+    material = material or cur["type"]
+
+    # Only the slot being changed needs to be sent. edit_status and the alpha
+    # channel are firmware-owned: whatever is sent, it stores 1 / 255.
+    send(s, "multiColorBox", "setInfo", data={"multi_color_box": [
+        {"id": 0, "slots": [{"index": idx, "sku": cur.get("sku", ""),
+                             "type": material, "color": colour,
+                             "color_group": [colour + [255]],
+                             "edit_status": 1}]}]})
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        r = read(s, 5)
+        if r and r[0].startswith("multiColorBox") and r[1] \
+                and r[1].get("action") == "setInfo":
+            if r[1].get("code") != 200:
+                sys.exit("refused: %s %s" % (r[1].get("code"), r[1].get("msg")))
+            print("slot %d: %s #%02X%02X%02X" % (slot, material, *colour))
+            return
+    sys.exit("no confirmation - check 'kobra slots'")
+
+
+AXIS_NO = {"x": 1, "y": 2, "z": 3}
+
+
+def _axis_cmd(s, axis, move_type, distance, timeout=120):
+    send(s, "axis", "move", data={"axis": axis, "move_type": move_type,
+                                  "distance": distance})
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = read(s, 6)
+        if r and r[0].startswith("axis/") and r[1]:
+            m = r[1]
+            return m.get("state"), m.get("code"), m.get("msg")
+    return None, None, None
+
+
+def _axis_pos(s):
+    send(s, "axis", "query")
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        r = read(s, 5)
+        if r and r[0].startswith("axis/") and r[1]:
+            d = r[1].get("data") or {}
+            c = d.get("coordinates")
+            if c:
+                return c
+    return None
+
+
+def cmd_home():
+    """kobra home - reference all axes. Required before any move."""
+    s = connect()
+    st, code, msg = _axis_cmd(s, 5, 2, 0)
+    if code != 200:
+        sys.exit("home refused: %s %s" % (code, msg))
+    print("homing started")
+
+
+def cmd_move():
+    """kobra move <x|y|z> <+/-mm> - relative jog, e.g. kobra move z +20
+
+    Relative jog. The printer must have been homed since power-on, otherwise
+    it answers 10901 "homing not performed" - run `kobra home` first.
+    """
+    if len(sys.argv) < 4:
+        sys.exit("usage: kobra move <x|y|z> <+/-mm>")
+    ax = sys.argv[2].lower()
+    if ax not in AXIS_NO:
+        sys.exit("axis must be x, y or z")
+    try:
+        dist = float(sys.argv[3])
+    except ValueError:
+        sys.exit("distance must be a number, e.g. +20 or -5")
+
+    s = connect()
+    before = _axis_pos(s)
+    st, code, msg = _axis_cmd(s, AXIS_NO[ax], 1 if dist >= 0 else 0,
+                              abs(dist))
+    if code == 10901:
+        sys.exit("printer has not been homed since power-on - run 'kobra home'")
+    if code == 10902:
+        sys.exit("out of range - that move would leave the build volume")
+    if code != 200:
+        sys.exit("move refused: %s %s" % (code, msg))
+    time.sleep(min(2 + abs(dist) / 10.0, 15))
+    after = _axis_pos(s)
+    if before and after:
+        print("%s %+g mm:  x=%.1f y=%.1f z=%.1f  ->  x=%.1f y=%.1f z=%.1f"
+              % (ax, dist, before["x"], before["y"], before["z"],
+                 after["x"], after["y"], after["z"]))
+    else:
+        print("%s %+g mm: %s" % (ax, dist, st))
+
+
+SERVICE_POS = (125.0, 10.0, 200.0)    # centred in X, 10mm from the front (Y=0), high Z
+Z_MAX = 249.9                          # measured; stay off the limit
+
+
+def _goto(s, cur, target):
+    """Move to an absolute position using relative jogs.
+
+    The printer only accepts relative moves, so compute the deltas. Z is
+    driven first when going UP (get the nozzle clear before crossing the
+    plate) and last when coming DOWN.
+    """
+    order = ["z", "y", "x"] if target[2] > cur["z"] else ["y", "x", "z"]
+    names = {"x": 0, "y": 1, "z": 2}
+    for ax in order:
+        delta = target[names[ax]] - cur[ax]
+        if abs(delta) < 0.5:
+            continue
+        st, code, msg = _axis_cmd(s, AXIS_NO[ax], 1 if delta > 0 else 0,
+                                  round(abs(delta), 1))
+        if code == 10901:
+            return False               # not homed - caller has to home first
+        if code == 10902:
+            print("  %s: out of range, skipped" % ax)
+        elif code != 200:
+            print("  %s: refused (%s %s)" % (ax, code, msg))
+        time.sleep(2 + abs(delta) / 12.0)
+    return True
+
+
+def cmd_release():
+    """kobra release - de-energise the steppers so the head can be pushed by hand.
+
+    This DROPS the homing reference: moves afterwards fail with 10901 until
+    `kobra home` is run again.
+    """
+    s = connect()
+    send(s, "axis", "turnOff", data=None)
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        r = read(s, 5)
+        if r and r[0].startswith("axis/") and r[1] \
+                and r[1].get("action") == "turnOff":
+            if r[1].get("code") != 200:
+                sys.exit("release refused: %s %s"
+                         % (r[1].get("code"), r[1].get("msg")))
+            print("motors released - the head can be moved by hand")
+            print("run 'kobra home' before any further move")
+            return
+    sys.exit("no reply to release")
+
+
+def cmd_service():
+    """kobra service [--hot [temp]] - park the nozzle where it can be worked on.
+
+    Centred in X (the printer sits in a box, so both sides must be reachable),
+    near the front, and high enough to leave room underneath for a drill or
+    cleaning needle. The bed is always left cold.
+
+    **Cold by default** - it positions the head and switches heating off, which
+    is what inspection wants. Pass --hot to soften filament for unclogging
+    (default 200 C, --hot 260 max). With --hot, heating starts immediately,
+    before any movement, so the nozzle is already warm once in position.
+
+    Homing is skipped when the printer is already referenced - a homing run
+    drives the bed through its full travel and back, which costs minutes for
+    nothing mid-session.
+
+    This is also the ONLY reliable way to set the nozzle temperature: a bare
+    tempature/set is answered 200/done and then dropped, and sending one
+    while service is holding temperature cancels that hold. To change the
+    temperature, run this command again with the new value.
+    """
+    args = sys.argv[2:]
+    hot = "--hot" in args or "-H" in args
+    rest = [a for a in args if not a.startswith("-")]
+    if rest and not hot:
+        sys.exit("a temperature only makes sense with --hot, "
+                 "e.g. 'kobra service --hot 220'")
+    temp = (float(rest[0]) if rest else 200.0) if hot else 0.0
+    if not 0 <= temp <= 260:
+        sys.exit("temperature must be 0-260 C")
+
+    s = connect()
+    send(s, "info")
+    d = None
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 5)
+        if r and r[0] == "info/report" and r[1]:
+            d = r[1]["data"]
+            break
+    if d and d.get("state") != "free":
+        sys.exit("printer is busy (%s) - not moving it" % d.get("state"))
+
+    if temp:
+        # heat while homing/moving rather than after, so the nozzle is
+        # already warm (or most of the way there) once positioned
+        send(s, "tempature", "set",
+             data={"target_nozzle_temp": temp, "target_hotbed_temp": 0})
+
+    # Home only if we have to. A homing run drives the bed through its full
+    # 200 mm of travel and back, which takes minutes - pure waste when the
+    # printer is already referenced. If the firmware reports a position, it
+    # is; only then can a move fail with 10901 "not homed since power-on".
+    cur = _axis_pos(s)
+    if cur is None:
+        print("homing ...")
+        st, code, msg = _axis_cmd(s, 5, 2, 0)
+        if code != 200:
+            sys.exit("home refused: %s %s" % (code, msg))
+
+        # homing time varies with how far off the last position was - poll
+        # instead of a fixed sleep so a quick home doesn't wait needlessly.
+        # Give it a few seconds up front so the move has actually started
+        # before the first query.
+        time.sleep(7)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            cur = _axis_pos(s)
+            if cur:
+                break
+            time.sleep(3)
+        if not cur:
+            sys.exit("could not read the head position after homing")
+    else:
+        print("already referenced (x=%.0f y=%.0f z=%.0f) - skipping home"
+              % (cur["x"], cur["y"], cur["z"]))
+    if not _goto(s, cur, SERVICE_POS):
+        # the position looked valid but the firmware disagrees - home and retry
+        print("not homed after all, homing ...")
+        _axis_cmd(s, 5, 2, 0)
+        time.sleep(7)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            cur = _axis_pos(s)
+            if cur:
+                break
+            time.sleep(3)
+        if cur:
+            _goto(s, cur, SERVICE_POS)
+
+    if not temp:
+        send(s, "tempature", "set",
+             data={"target_nozzle_temp": 0, "target_hotbed_temp": 0})
+    time.sleep(3)
+    pos = _axis_pos(s)
+    if pos:
+        print("nozzle at x=%.0f y=%.0f z=%.0f  (~%.0f mm clear below)"
+              % (pos["x"], pos["y"], pos["z"], Z_MAX - pos["z"]))
+    if temp:
+        print("nozzle heating to %g C, bed left cold" % temp)
+        print("when finished:  kobra cooldown")
+    else:
+        print("heaters off - nozzle may still be hot from earlier, check "
+              "'kobra status' before touching it")
+
+
+def cmd_cooldown():
+    """kobra cooldown - switch both heaters off."""
+    s = connect()
+    send(s, "tempature", "set",
+         data={"target_nozzle_temp": 0, "target_hotbed_temp": 0})
+    time.sleep(3)
+    print("heaters off")
+
+
+def cmd_help():
+    """kobra help [command] - list every command, or explain one in full.
+
+    The text comes from the command docstrings, so it cannot drift out of
+    sync with what the commands actually do.
+    """
+    want = sys.argv[2] if len(sys.argv) > 2 else None
+    if want in ("-h", "--help", "help"):
+        want = None
+
+    if want:
+        fn = cmds.get(want)
+        if fn is None:
+            sys.exit("no such command: %s (try 'kobra help')" % want)
+        doc = (fn.__doc__ or "").strip("\n")
+        print(textwrap.dedent(doc).strip())
+        return
+
+    print("kobra <command> [args]   - Anycubic Kobra S1 over the LAN\n")
+    gruppen = [
+        ("status and info", ["status", "watch", "why", "log", "last-error", "slots", "speed"]),
+        ("running a job",   ["pause", "resume", "stop"]),
+        ("camera",          ["camera", "snapshot", "stream"]),
+        ("head and nozzle", ["home", "move", "service", "cooldown", "release"]),
+        ("filament",        ["setslot"]),
+        ("fans",            ["fan"]),
+        ("low level",       ["raw", "help"]),
+    ]
+    for titel, namen in gruppen:
+        print("%s:" % titel)
+        for n in namen:
+            fn = cmds.get(n)
+            if fn is None:
+                continue
+            erste = (fn.__doc__ or n).strip().split("\n")[0]
+            erste = erste.replace("kobra ", "", 1)
+            if " - " in erste:
+                sig, zweck = erste.split(" - ", 1)
+            else:
+                sig, zweck = erste, ""
+            print("  %-36s %s" % (sig.strip(), zweck.strip()))
+        print()
+    print("kobra help <command>   full description of one command")
+    print("Slicing and printing are separate tools: kobra-slice, kobra-print.")
+
+
+
+cmds = {"status": cmd_status, "watch": cmd_watch,
+        "slots": cmd_slots, "raw": cmd_raw,
+        "camera": cmd_camera, "snapshot": cmd_snapshot,
+        "stream": cmd_stream, "speed": cmd_speed,
+        "pause": cmd_pause, "resume": cmd_resume,
+        "stop": cmd_stop, "cancel": cmd_stop,
+        "why": cmd_why, "log": cmd_log, "last-error": cmd_lasterror,
+        "setslot": cmd_setslot, "fan": cmd_fan,
+        "move": cmd_move, "home": cmd_home,
+        "service": cmd_service, "cooldown": cmd_cooldown,
+        "release": cmd_release,
+        "help": cmd_help}
+arg = sys.argv[1] if len(sys.argv) > 1 else "status"
+if arg in ("-h", "--help"):
+    arg = "help"
+fn = cmds.get(arg)
+if fn is None:
+    sys.exit("no such command: %s (try 'kobra help')" % arg)
+try:
+    fn()
+except BrokenPipeError:
+    # piping into head/less closes stdout early - not an error
+    try:
+        sys.stdout.close()
+    except Exception:
+        pass
+    os._exit(0)

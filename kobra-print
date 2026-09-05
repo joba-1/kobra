@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Upload a gcode file to the Kobra S1 and start printing it.
+
+    kobra-print job.gcode [--slot N] [--timelapse] [--name NAME] [--no-start]
+
+Upload and start are two separate steps in the printer's protocol; this does
+both. Prints the printer's own reply so a refusal is visible rather than silent.
+"""
+import argparse
+import hashlib
+import json
+import os
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import uuid
+
+CFG = os.path.expanduser("~/.config/kobra")
+conn = json.load(open(os.path.join(CFG, "conn.json")))
+HOST = conn["ip"]
+USER = conn["username"].encode()
+PASS = conn["password"].encode()
+DEV = conn["deviceId"]
+MODE = str(conn["modeId"])
+BASE = "anycubic/anycubicCloud/v1"
+PUB = BASE + "/printer/public/" + MODE + "/" + DEV + "/"
+CMD = BASE + "/web/printer/" + MODE + "/" + DEV + "/"
+
+
+def die(msg):
+    sys.exit("kobra-print: " + msg)
+
+
+def enc(b):
+    return struct.pack("!H", len(b)) + b
+
+
+def vlen(n):
+    o = b""
+    while True:
+        b = n % 128
+        n //= 128
+        o += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return o
+
+
+def rl(s):
+    m = 1
+    v = 0
+    while True:
+        b = s.recv(1)[0]
+        v += (b & 127) * m
+        m *= 128
+        if not b & 128:
+            return v
+
+
+def connect():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(os.path.join(CFG, "client.crt"),
+                        os.path.join(CFG, "client.key"))
+    s = ctx.wrap_socket(socket.create_connection((HOST, 9883), timeout=15))
+    cid = ("kprint-%s" % uuid.uuid4().hex[:8]).encode()
+    pk = (enc(b"MQTT") + bytes([4, 0xC2]) + struct.pack("!H", 60)
+          + enc(cid) + enc(USER) + enc(PASS))
+    s.send(bytes([0x10]) + vlen(len(pk)) + pk)
+    r = s.recv(4)
+    if len(r) < 4 or r[3] != 0:
+        die("MQTT connect refused")
+    sub = struct.pack("!H", 1) + enc((PUB + "print/report").encode()) + bytes([0])
+    s.send(bytes([0x82]) + vlen(len(sub)) + sub)
+    s.recv(5)
+    return s
+
+
+def read(s, timeout):
+    s.settimeout(timeout)
+    try:
+        h = s.recv(1)
+        if not h:
+            return None
+        if h[0] >> 4 != 3:
+            n = rl(s)
+            if n:
+                s.recv(n)
+            return ("", None)
+        n = rl(s)
+        b = b""
+        while len(b) < n:
+            c = s.recv(n - len(b))
+            if not c:
+                break
+            b += c
+        tl = struct.unpack("!H", b[:2])[0]
+        top = b[2:2 + tl].decode("utf8", "replace").replace(PUB, "")
+        try:
+            return (top, json.loads(b[2 + tl:].decode()))
+        except Exception:
+            return (top, None)
+    except socket.timeout:
+        return ("", None)
+
+
+def info():
+    """One info/report, for the upload URL."""
+    s = connect()
+    sub = struct.pack("!H", 2) + enc((PUB + "info/report").encode()) + bytes([0])
+    s.send(bytes([0x82]) + vlen(len(sub)) + sub)
+    s.recv(5)
+    body = json.dumps({"type": "info", "action": "query", "timestamp": 0,
+                       "msgid": str(uuid.uuid4()), "data": None}).encode()
+    pub = enc((CMD + "info").encode()) + body
+    s.send(bytes([0x30]) + vlen(len(pub)) + pub)
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        r = read(s, 6)
+        if r and r[0] == "info/report" and r[1]:
+            return r[1]["data"]
+    die("no info reply from printer")
+
+
+LEVEL_STATE = os.path.join(CFG, "last_mesh")
+SMALL_MM = 120.0          # a part this size or less does not need a full mesh
+OFF_CENTRE_MM = 40.0      # ... as long as it sits near the middle of the plate
+
+
+def model_footprint(path):
+    """(size_mm, offset_from_centre_mm) of the real model in a gcode file.
+
+    Purge line and prime tower are excluded - they sit at the plate edges and
+    would make every part look huge and off-centre.
+    """
+    import re
+    xs, ys = [], []
+    cur = ""
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if line.startswith(";TYPE:"):
+                cur = line[6:].strip()
+                continue
+            if not line.startswith("G1 ") or " E" not in line:
+                continue
+            if "Prime tower" in cur or "Custom" in cur:
+                continue
+            mx = re.search(r"X([-0-9.]+)", line)
+            my = re.search(r"Y([-0-9.]+)", line)
+            if mx:
+                xs.append(float(mx.group(1)))
+            if my:
+                ys.append(float(my.group(1)))
+    if not xs or not ys:
+        return None, None
+    size = max(max(xs) - min(xs), max(ys) - min(ys))
+    cx, cy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+    off = ((cx - 125.0) ** 2 + (cy - 125.0) ** 2) ** 0.5
+    return size, off
+
+
+def decide_leveling(gcode, force_on, force_off):
+    """Return (do_mesh, why).
+
+    Skip the mesh only when all of these hold:
+      * a mesh was already run today (state file), and
+      * the part is small, and
+      * the part sits near the plate centre.
+    Anything unknown falls back to running the mesh - a wasted probe costs
+    minutes, a bad first layer costs the whole print.
+    """
+    if force_on:
+        return True, "forced by --level"
+    if force_off:
+        return False, "forced by --no-level"
+
+    import datetime
+    today = datetime.date.today().isoformat()
+    last = ""
+    try:
+        last = open(LEVEL_STATE).read().strip()
+    except OSError:
+        pass
+    if last != today:
+        return True, "first print today"
+
+    size, off = model_footprint(gcode)
+    if size is None:
+        return True, "could not measure the model"
+    if size > SMALL_MM:
+        return True, "part is %.0f mm (> %.0f)" % (size, SMALL_MM)
+    if off > OFF_CENTRE_MM:
+        return True, "part is %.0f mm off centre (> %.0f)" % (off, OFF_CENTRE_MM)
+    return False, "%.0f mm part near centre, mesh already run today" % size
+
+
+def remember_mesh():
+    import datetime
+    try:
+        with open(LEVEL_STATE, "w") as fh:
+            fh.write(datetime.date.today().isoformat())
+    except OSError:
+        pass
+
+
+def slot_info(slot):
+    """Read a filament slot from the printer: material type and colour.
+
+    Takes a 0-based firmware index. Callers pass user-facing 1-4 minus one -
+    the GUI and touch screen number the spindles 1-4, so nothing user-facing
+    should ever show 0-3. Do not hardcode the material: "PLA" and "PLA +" are
+    different strings to the firmware, and the GUI sends the colour too.
+    """
+    s = connect()
+    sub = struct.pack("!H", 3) + enc((PUB + "multiColorBox/report").encode()) + bytes([0])
+    s.send(bytes([0x82]) + vlen(len(sub)) + sub)
+    s.recv(5)
+    body = json.dumps({"type": "multiColorBox", "action": "getInfo",
+                       "timestamp": 0, "msgid": str(uuid.uuid4()),
+                       "data": None}).encode()
+    pub = enc((CMD + "multiColorBox").encode()) + body
+    s.send(bytes([0x30]) + vlen(len(pub)) + pub)
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        r = read(s, 6)
+        if r and r[0].startswith("multiColorBox") and r[1]:
+            for box in (r[1]["data"] or {}).get("multi_color_box", []):
+                for sl in box.get("slots", []):
+                    if sl.get("index") == slot:
+                        return sl
+            die("slot %d not found - 'kobra slots' lists what is there"
+                % (slot + 1))
+    die("no multiColorBox reply; cannot confirm the filament slot")
+
+
+def verify_started(timeout=90):
+    """Confirm the printer really began, not just accepted the job.
+
+    A start can be ACCEPTED and then stall: the job is loaded, printer reports
+    busy with print_status 6, but every temperature target stays 0 and nothing
+    happens. The user has seen the same stall when starting from the slicer
+    GUI, so it is a printer-side race, not a client bug. Detect it rather than
+    reporting a success that never happened.
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(6)
+        try:
+            d = info()
+        except SystemExit:
+            continue
+        pr = d.get("project") or {}
+        st = pr.get("state")
+        temp = d.get("temp") or {}
+        targets = (temp.get("target_nozzle_temp") or 0,
+                   temp.get("target_hotbed_temp") or 0)
+        if st in ("auto_leveling", "preheating", "printing", "paused"):
+            return True, st
+        if d.get("state") == "free":
+            return False, "printer went idle"
+        if max(targets) > 0:
+            return True, st or "heating"
+    return False, "no heating after %ds (stalled start)" % timeout
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("gcode")
+    ap.add_argument("--slot", type=int, default=None,
+                    help="ACE filament slot 1-4, left to right (see 'kobra slots')")
+    ap.add_argument("--level", action="store_true",
+                    help="force a full bed mesh even if it would be skipped")
+    ap.add_argument("--no-level", action="store_true",
+                    help="skip the full bed-mesh probe. Saves minutes on a\n                          small part; the printer still does its Z-zero\n                          touch-off. Use only when the last mesh is still\n                          valid (plate not swapped, nothing re-seated)")
+    ap.add_argument("--timelapse", action="store_true",
+                    help="record the built-in (smooth) timelapse")
+    ap.add_argument("--name",
+                    help="filename to store on the printer - MUST end in "
+                         ".gcode or upload fails with 19007 Invalid gcode "
+                         "file (the default auto-generated name already has "
+                         "the extension; this only bites explicit --name)")
+    ap.add_argument("--no-start", action="store_true",
+                    help="upload only, do not start printing")
+    args = ap.parse_args()
+
+    path = os.path.abspath(os.path.expanduser(args.gcode))
+    if not os.path.exists(path):
+        die("no such file: " + path)
+
+    d = info()
+    if d.get("state") != "free" and not args.no_start:
+        pr = d.get("project") or {}
+        die("printer is busy (%s, %s) - cancel it first with 'kobra stop --yes'"
+            % (d.get("state"), pr.get("state")))
+
+    if args.name and not args.name.lower().endswith(".gcode"):
+        die("--name must end in .gcode (firmware rejects the upload with "
+            "19007 Invalid gcode file otherwise), got: %s" % args.name)
+
+    url = d["urls"]["fileUploadurl"]
+    name = args.name or (time.strftime("%Y%m%d-%H%M%S-")
+                         + os.path.basename(path))
+    blob = open(path, "rb").read()
+    md5 = hashlib.md5(blob).hexdigest()
+
+    # NOTE: the form field must be called "gcode"; "file" is rejected as
+    # "19007 Invalid gcode file".
+    #
+    # X-File-Length is what stops the panel from getting stuck on
+    # "Downloading firmware, please wait ... N%" (isolated 2026-08-23).
+    # Without it the printer cannot tell how far the transfer has got,
+    # leaves its progress display standing and never clears it - the
+    # message then survives until the next restart. With the header the
+    # upload finishes cleanly and the panel returns to its normal menu.
+    # The X-BBL-* headers are what the slicer GUI sends; harmless, kept
+    # so the request looks like the one the firmware expects.
+    r = subprocess.run(
+        ["curl", "-s", "-m", "180",
+         "-H", "User-Agent: AnycubicSlicerNext/1.3.7.3",
+         "-H", "X-BBL-Client-Name: AnycubicSlicerNext",
+         "-H", "X-BBL-Client-Type: slicer",
+         "-H", "X-BBL-Client-Version: 01.03.07.03",
+         "-H", "X-BBL-Language: de-DE",
+         "-H", "X-BBL-OS-Type: linux",
+         "-H", "X-File-Length: %d" % len(blob),
+         "-F", "filename=%s" % name,
+         "-F", "gcode=@%s;filename=%s" % (path, name), url],
+        capture_output=True, text=True)
+    try:
+        up = json.loads(r.stdout)
+    except Exception:
+        die("upload: unexpected reply: %s" % (r.stdout or r.stderr)[:200])
+    if up.get("code") != 200:
+        die("upload failed: %s" % up)
+    print("uploaded %s (%.2f MB)" % (name, len(blob) / 1e6))
+
+    if args.no_start:
+        return
+
+    do_mesh, why = decide_leveling(path, args.level, args.no_level)
+
+    ams = {}
+    if args.slot is not None:
+        if not 1 <= args.slot <= 4:
+            die("--slot is 1-4 (left to right), got %d" % args.slot)
+        # user-facing numbering is 1-4; the firmware wants 0-3.
+        wire_slot = args.slot - 1
+        sl = slot_info(wire_slot)
+        colour = list(sl.get("color") or [0, 0, 0])
+        while len(colour) < 4:
+            colour.append(255)
+        ams = {"use_ams": True, "ams_box_mapping": [
+            {"paint_index": wire_slot, "ams_index": wire_slot,
+             "material_type": sl.get("type") or "PLA",
+             "paint_color": colour, "ams_color": colour}]}
+        print("slot %d: %s rgb%s" % (args.slot, sl.get("type"),
+                                     tuple(colour[:3])))
+
+    # md5, filesize and filetype:1 are all required - without them the printer
+    # answers 10105 "download failed", which looks like a path problem.
+    data = {
+        "taskid": "-1",
+        "url": "https://anycubic.com/store/aaa.gcode",   # ignored for local
+        "filename": name,
+        "md5": md5,
+        "filepath": None,
+        "filetype": 1,
+        "project_type": 1,
+        "filesize": len(blob),
+        "ams_settings": ams,
+        "task_settings": {
+            "auto_leveling": 1 if do_mesh else 0,
+            "vibration_compensation": 0,
+            "flow_calibration": 0,
+            "dry_mode": 1,
+            "timelapse": {"status": 1 if args.timelapse else 0,
+                          "count": 0, "type": 1 if args.timelapse else 0},
+            "ai_settings": {"status": 0, "count": 0, "type": 0},
+            "model_objects_skip_parts": [],
+        },
+    }
+    s = connect()
+    body = json.dumps({"type": "print", "action": "start", "timestamp": 0,
+                       "msgid": str(uuid.uuid4()), "data": data}).encode()
+    pub = enc((CMD + "print").encode()) + body
+    s.send(bytes([0x30]) + vlen(len(pub)) + pub)
+
+    t0 = time.time()
+    while time.time() - t0 < 30:
+        r = read(s, 8)
+        if r and r[0].startswith("print/") and r[1]:
+            m = r[1]
+            if m.get("action") != "start":
+                continue
+            if m.get("code") != 200:
+                die("start refused: state=%s code=%s msg=%s"
+                    % (m.get("state"), m.get("code"), m.get("msg")))
+            pr = m.get("data") or {}
+            print("started: %s" % m.get("state"))
+            print("  layers %s   eta %s min"
+                  % (pr.get("total_layers"), pr.get("remain_time")))
+            if args.timelapse:
+                print("  timelapse: on")
+            if do_mesh:
+                print("  bed mesh: full probe (%s)" % why)
+                remember_mesh()
+            else:
+                print("  bed mesh: skipped (%s)" % why)
+            ok, why = verify_started()
+            if not ok:
+                sys.stderr.write(
+                    "\nWARNING: start did not take (%s).\n"
+                    "  The printer accepted the job but is not heating.\n"
+                    "  Fix: kobra stop --yes, wait for 'free', then start again.\n"
+                    % why)
+                sys.exit(2)
+            print("  confirmed: %s" % why)
+            return
+    die("no reply to start - check 'kobra status'")
+
+
+if __name__ == "__main__":
+    main()
