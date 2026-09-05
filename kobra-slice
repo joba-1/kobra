@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 SYS = os.path.expanduser("~/.config/AnycubicSlicerNext/system/Anycubic")
-USER = os.path.expanduser("~/.config/AnycubicSlicerNext/user/579964")
+USERS = os.path.expanduser("~/.config/AnycubicSlicerNext/user")
 MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.15"
 # The process profile lists compatible_printers by this exact name, so the
 # merged machine must be handed to the slicer under it whatever the user
@@ -31,11 +31,36 @@ def die(msg):
     sys.exit("kobra-slice: " + msg)
 
 
+def user_roots(kind):
+    """Every user profile directory for `kind`, each account's overlays first.
+
+    The slicer files profiles under an account directory named after the
+    Anycubic cloud user id, or "default" when signed out - and one machine can
+    carry both. Measured 2026-09-05: job6 has 579964 populated and default
+    empty, job7 has only default. Hardcoding a single id therefore found
+    nothing at all on any host where it differed, and the script's own
+    defaults matched no file: "no filament profile matching ...".
+
+    Accounts are walked in sorted order so that which one wins, when two hold
+    a matching name, is at least repeatable.
+    """
+    roots = []
+    try:
+        accounts = sorted(os.listdir(USERS))
+    except OSError:
+        return roots
+    for acct in accounts:
+        for sub in (os.path.join(USERS, acct, kind),
+                    os.path.join(USERS, acct, kind, "base")):
+            if os.path.isdir(sub):
+                roots.append(sub)
+    return roots
+
+
 def find_profile(kind, needle):
     """Find a process/filament profile by substring, user profiles first."""
     hits = []
-    for root in (os.path.join(USER, kind), os.path.join(USER, kind, "base"),
-                 os.path.join(SYS, kind)):
+    for root in user_roots(kind) + [os.path.join(SYS, kind)]:
         if not os.path.isdir(root):
             continue
         for f in sorted(os.listdir(root)):
@@ -62,8 +87,7 @@ def resolve_profile(path, kind):
     while parent:
         cand = os.path.join(SYS, kind, parent + ".json")
         if not os.path.exists(cand):
-            for root in (os.path.join(USER, kind),
-                         os.path.join(USER, kind, "base")):
+            for root in user_roots(kind):
                 alt = os.path.join(root, parent + ".json")
                 if os.path.exists(alt):
                     cand = alt
