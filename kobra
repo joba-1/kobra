@@ -238,7 +238,10 @@ def cmd_watch():
                 fkey = (d.get("fan_speed_pct"), d.get("aux_fan_speed_pct"),
                         d.get("box_fan_level"))
                 if fkey != (None, None, None) and changed("fans", fkey):
-                    print("%s fans  part %s%%  aux %s%%  box %s"
+                    # box_fan_level is a percentage too, despite the name:
+                    # setting it to 37 reads back as 37, no quantisation
+                    # (measured 2026-09-06). Only the field name says "level".
+                    print("%s fans  part %s%%  aux %s%%  box %s%%"
                           % (ts, d.get("fan_speed_pct"),
                              d.get("aux_fan_speed_pct"),
                              d.get("box_fan_level")))
@@ -585,6 +588,10 @@ def cmd_fan():
              cools a finished part and the plate
       box    enclosure extraction, out through the filter
 
+    All three are percentages 0-100, box included: its field is called
+    box_fan_level rather than _pct, but setting it to 37 reads back as 37 with
+    no quantisation (measured 2026-09-06). Only the name suggests steps.
+
     So for cooling down after a print, `aux` is the one to reach for. `part`
     sounds like the obvious choice and is not.
 
@@ -607,7 +614,9 @@ def cmd_fan():
             if r and r[0] == "fan/report" and r[1]:
                 d = r[1].get("data") or {}
                 for name, key in FANS.items():
-                    print("  %-5s %-20s %s" % (name, key, d.get(key, "?")))
+                    v = d.get(key, "?")
+                    print("  %-5s %-20s %s" % (name, key,
+                                               v if v == "?" else "%s%%" % v))
                 return
         sys.exit("no reply")
 
