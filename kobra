@@ -230,6 +230,25 @@ def cmd_watch():
                               % (ts, n, tn, b, tb))
 
             if top == "info/report":
+                # Fans, because "why is something blowing?" is a real question
+                # and the answer is not always the print: the cooldown block
+                # kobra-slice appends runs the side fan for minutes AFTER the
+                # last layer, while the job still reports busy. Reported on
+                # change only, like everything else here.
+                fkey = (d.get("fan_speed_pct"), d.get("aux_fan_speed_pct"),
+                        d.get("box_fan_level"))
+                if fkey != (None, None, None) and changed("fans", fkey):
+                    print("%s fans  part %s%%  aux %s%%  box %s"
+                          % (ts, d.get("fan_speed_pct"),
+                             d.get("aux_fan_speed_pct"),
+                             d.get("box_fan_level")))
+                skey = d.get("print_speed_mode")
+                if skey is not None and changed("speedmode", skey):
+                    print("%s speed mode %s (%s)"
+                          % (ts, skey,
+                             {1: "quiet", 2: "standard", 3: "sport",
+                              4: "ludicrous"}.get(skey, "?")))
+
                 pr = d.get("project") or {}
                 key = (d.get("state"), pr.get("state"), pr.get("curr_layer"))
                 if changed("job", key):
