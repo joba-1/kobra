@@ -584,6 +584,15 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
             capped += hit
         out.append(line)
 
+    if speed:
+        # A marker kobra-print can find without parsing the whole file. The
+        # throttle is invisible otherwise, and the printer's speed MODE is a
+        # multiplier on top of these feedrates - so a job sliced for 30 mm/s
+        # and started in "sport" silently runs faster than intended, which is
+        # exactly the failure this stamp lets the start path catch.
+        out.insert(0, "; kobra-slice: start-speed %g mm/s for layers 1-%d "
+                      "- requires print_speed_mode standard" % (speed, layers))
+
     if temp is not None and not restored:
         # Fewer layers than requested - the part is shorter than the ramp.
         # Leaving the boost standing would run the whole print hot.

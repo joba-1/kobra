@@ -437,22 +437,77 @@ def cmd_stream():
     print(STREAM_URL)
 
 
+# A cold-started camera needs far longer than the 2 s with_camera() waits.
+# Measured 2026-09-06 against a running print: with the camera already on,
+# ffmpeg returns a frame in about a second; started from cold it took 13 s -
+# and ffmpeg spends that time BLOCKED on the socket, waiting for the first
+# data, not failing. So the fix is one long window, not many short ones. An
+# earlier cut capped each attempt at 12 s and retried four times: every
+# attempt was killed one second short of success and the whole 70 s was
+# wasted.
+#
+# A budget rather than a fixed attempt count, because the two failure modes
+# want opposite treatment: ffmpeg exiting immediately (nothing listening yet)
+# should be retried, while ffmpeg still waiting when the budget runs out means
+# the stream is not coming and another attempt would only stall the caller.
+SNAP_BUDGET = 45           # seconds for the whole grab, retries included
+SNAP_RETRY_GAP = 2
+
+
 def cmd_snapshot():
     """kobra snapshot [file.jpg] - grab one frame from the live stream.
 
-    Leaves the camera in whatever state it was in beforehand.
+    Leaves the camera in whatever state it was in beforehand, and retries a
+    few times before giving up.
+
+    Nothing here touches the print. The camera is switched over the `video`
+    MQTT type, the frame is pulled from the HTTP stream, and neither affects
+    motion, temperature or the job - so the retries cannot pause or slow a
+    running print. The whole call is bounded (4 x 12 s of ffmpeg plus 12 s of
+    pauses, 60 s worst case) so a caller on a schedule - the watchdog taking
+    its layer-1 shots - is not held up either.
+
+    The stream serves several readers at once, so a snapshot does not disturb
+    anyone already watching in the slicer or in VLC.
     """
     out = (sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("-")
            else time.strftime("kobra-%Y%m%d-%H%M%S.jpg"))
 
-    def grab():
-        rc = subprocess.call(
+    def attempt(budget):
+        """(ok, timed_out) for one ffmpeg run inside `budget` seconds."""
+        p = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-y", "-i", STREAM_URL,
              "-frames:v", "1", "-q:v", "2", out],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if rc != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
-            sys.exit("ffmpeg could not capture a frame")
-        print("%s (%d bytes)" % (out, os.path.getsize(out)))
+        try:
+            p.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return False, True
+        ok = (p.returncode == 0 and os.path.exists(out)
+              and os.path.getsize(out) > 0)
+        return ok, False
+
+    def grab():
+        deadline = time.time() + SNAP_BUDGET
+        tries = 0
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            tries += 1
+            ok, timed_out = attempt(left)
+            if ok:
+                print("%s (%d bytes)%s"
+                      % (out, os.path.getsize(out),
+                         "" if tries == 1 else "  [Versuch %d]" % tries))
+                return
+            if timed_out:
+                break
+            time.sleep(SNAP_RETRY_GAP)
+        sys.exit("ffmpeg could not capture a frame within %d s (%d attempts)"
+                 % (SNAP_BUDGET, tries))
 
     with_camera(grab)
 

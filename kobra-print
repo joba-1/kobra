@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -266,6 +267,76 @@ def verify_started(timeout=90):
     return False, "no heating after %ds (stalled start)" % timeout
 
 
+START_SPEED_RE = re.compile(r"^; kobra-slice: start-speed ([\d.]+) mm/s "
+                            r"for layers 1-(\d+)")
+
+
+def start_speed_stamp(path):
+    """(speed, layers) if the gcode was sliced with a start-layer throttle.
+
+    kobra-slice writes the stamp on the first line, so this reads one line and
+    not 2.8 MB.
+    """
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        m = START_SPEED_RE.match(fh.readline())
+    return (float(m.group(1)), int(m.group(2))) if m else None
+
+
+def speed_mode():
+    """The printer's speed mode as a name, or None if it cannot be read.
+
+    Shelling out to `kobra` rather than reopening the MQTT connection here:
+    the two are always deployed together, and a second implementation of the
+    same query is a second thing to keep correct.
+    """
+    try:
+        r = subprocess.run(["kobra", "speed"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"print_speed_mode:\s*\d+\s*\((\w+)\)", r.stdout or "")
+    return m.group(1) if m else None
+
+
+def check_speed_mode(path):
+    """Warn when the speed mode would undo the gcode's start-layer throttle.
+
+    The mode is a MULTIPLIER the firmware applies on top of every feedrate in
+    the file, so it sits above everything kobra-slice can verify: the slice
+    summary happily reports "gemessen max 30.0 mm/s" while the nozzle runs
+    faster. Learned the hard way on 2026-09-06 - switching standard -> sport
+    during layer 1 of a 250 x 220 mm PETG lid took the line-to-line bonding
+    straight back out, and the print had to be restarted.
+
+    A warning, not a refusal: running the later layers faster is a legitimate
+    thing to want, and only layers 1-N care.
+    """
+    stamp = start_speed_stamp(path)
+    if not stamp:
+        return
+    speed, layers = stamp
+    mode = speed_mode()
+    if mode is None:
+        print("kobra-print: HINWEIS: gcode ist auf %g mm/s fuer Schicht 1-%d "
+              "gedrosselt, der Geschwindigkeitsmodus liess sich aber nicht "
+              "lesen - bitte selbst pruefen ('kobra speed')"
+              % (speed, layers), file=sys.stderr)
+        return
+    if mode == "standard":
+        print("  start speed: %g mm/s for layers 1-%d, mode standard - ok"
+              % (speed, layers))
+        return
+    print("\n" + "!" * 72, file=sys.stderr)
+    print("kobra-print: WARNUNG: der Geschwindigkeitsmodus steht auf '%s', "
+          "nicht 'standard'." % mode, file=sys.stderr)
+    print("  Dieses gcode ist auf %g mm/s fuer Schicht 1-%d gedrosselt, damit "
+          "die erste Lage haftet." % (speed, layers), file=sys.stderr)
+    print("  Der Modus ist ein Multiplikator auf ALLE Vorschuebe - '%s' hebt "
+          "die Drosselung wieder auf." % mode, file=sys.stderr)
+    print("  Beheben mit:  kobra speed standard", file=sys.stderr)
+    print("!" * 72 + "\n", file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("gcode")
@@ -289,6 +360,8 @@ def main():
     path = os.path.abspath(os.path.expanduser(args.gcode))
     if not os.path.exists(path):
         die("no such file: " + path)
+
+    check_speed_mode(path)
 
     d = info()
     if d.get("state") != "free" and not args.no_start:
