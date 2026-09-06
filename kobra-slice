@@ -521,14 +521,28 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
     and the extra dwell time are worth paying for, so the rest is done here,
     on the finished gcode, in the same spirit as add_cooldown().
 
-    Speed: F is capped on extruding moves only, from layer 1 - NOT from
-    layer 2. initial_layer_speed and initial_layer_infill_speed were both set
-    to 30 in a real slice on 2026-09-06 and the slicer still emitted F2700
-    (45 mm/s) for the outer wall, bottom surface and gap infill of layer 1, so
-    the profile keys cannot be relied on and the gcode is the only place the
-    speed is actually settled. Travel moves keep their own F, and a move that
-    carries E but no F inherits the capped rate, which is what sticky F is for
-    - so no separate bookkeeping is needed.
+    Speed: F is capped from layer 1 - NOT from layer 2.
+    initial_layer_speed and initial_layer_infill_speed were both set to 30 in
+    a real slice on 2026-09-06 and the slicer still emitted F2700 (45 mm/s)
+    for the outer wall, bottom surface and gap infill of layer 1, so the
+    profile keys cannot be relied on and the gcode is the only place the speed
+    is actually settled.
+
+    TWO kinds of line carry the feedrate and BOTH must be capped:
+
+      * moves that extrude (`G1 X.. Y.. E.. F..`), and
+      * bare feedrate settings (`G1 F3600` on a line of its own).
+
+    Capping only the first kind silently does nothing to most of a layer.
+    Measured on this same file before the fix: layer 2 held 23 extruding lines
+    carrying F, all duly capped to F1800, and 67 bare `G1 F3600` lines that
+    were skipped - so 99 % of the layer's 129 m of extrusion inherited
+    60 mm/s and the slowdown existed only in the lines nobody was walking.
+    Layer 1 escaped by luck, its bare lines already being F1800.
+
+    Travel moves are deliberately left alone: they carry their own explicit F,
+    which overrides any bare setting, so slowing the part does not slow the
+    hops between islands.
 
     Temperature: M104 at the start, restored at the start of layer
     `layers` + 1. Layer 1 already comes out of the profile via G9111; setting
@@ -541,6 +555,8 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
     limit = int(round(speed * 60)) if speed else None
     with open(path, encoding="utf-8", errors="replace") as fh:
         lines = fh.read().split("\n")
+
+    bare_f = re.compile(r"^G1 F\d+(?:\.\d+)?\s*(?:;.*)?$")
 
     def cap(line):
         m = re.search(r"\bF(\d+(?:\.\d+)?)", line)
@@ -562,8 +578,8 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
             if 1 <= layer <= layers:
                 touched += 1
             continue
-        if (limit and 1 <= layer <= layers
-                and line.startswith("G1 ") and re.search(r"\bE-?\d", line)):
+        if (limit and 1 <= layer <= layers and line.startswith("G1 ")
+                and (re.search(r"\bE-?\d", line) or bare_f.match(line))):
             line, hit = cap(line)
             capped += hit
         out.append(line)
@@ -578,6 +594,52 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
     with open(path, "w") as fh:
         fh.write("\n".join(out))
     return touched, capped
+
+
+def start_layer_speed(path, layers):
+    """The speed the nozzle ACTUALLY runs in the first `layers` layers.
+
+    Walks the finished gcode with sticky-F semantics - the same way the
+    firmware reads it - and returns (max mm/s, distance-weighted mean mm/s)
+    over extruding moves. Counting the F values that appear on extruding lines
+    is NOT the same thing and is exactly the mistake that let a whole layer run
+    at full speed while every line anyone looked at said 30 mm/s: most moves
+    carry no F at all and inherit it from a bare `G1 F` line somewhere above.
+
+    Returns (None, None) if the file has no extruding move in those layers.
+    """
+    x = y = f = None
+    layer = 0
+    total = weighted = 0.0
+    fastest = 0.0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(";LAYER_CHANGE"):
+                layer += 1
+                if layer > layers:
+                    break
+                continue
+            if line[:2] not in ("G1", "G0"):
+                continue
+            d = dict((m[0], float(m[1]))
+                     for m in re.findall(r"([XYEF])(-?[\d.]+)", line))
+            if "F" in d:
+                f = d["F"]
+            nx, ny = d.get("X", x), d.get("Y", y)
+            if (1 <= layer and None not in (x, y, nx, ny)
+                    and d.get("E", 0) > 0 and f):
+                dist = math.hypot(nx - x, ny - y)
+                if dist:
+                    total += dist
+                    weighted += dist * f / 60.0
+                    fastest = max(fastest, f / 60.0)
+            if nx is not None:
+                x = nx
+            if ny is not None:
+                y = ny
+    if not total:
+        return None, None
+    return round(fastest, 1), round(weighted / total, 1)
 
 
 def add_cooldown(path, seconds):
@@ -780,6 +842,8 @@ def main():
         ap.error("--walls must be >= 0")
     if args.temp is not None and not 150 <= args.temp <= 300:
         ap.error("--temp must be between 150 and 300")
+    if args.start_speed is not None and not 1 <= args.start_speed <= 300:
+        ap.error("--start-speed must be between 1 and 300")
     if args.start_temp is not None and not 150 <= args.start_temp <= 300:
         ap.error("--start-temp must be between 150 and 300")
     if args.bed_temp is not None and not 0 <= args.bed_temp <= 110:
@@ -903,6 +967,9 @@ def main():
                 speed=args.start_speed,
                 temp=None if args.start_temp is None else int(args.start_temp),
                 base_temp=base)
+        start_fastest = start_mean = None
+        if args.start_speed is not None:
+            start_fastest, start_mean = start_layer_speed(out, args.start_layers)
         if args.cooldown_fan > 0:
             add_cooldown(out, args.cooldown_fan)
         info = gcode_info(out)
@@ -925,6 +992,13 @@ def main():
         info["start_temp"] = args.start_temp
         info["start_layers_touched"] = start_layers
         info["start_feedrates_capped"] = start_capped
+        # Read back with sticky-F semantics, not by counting the F values that
+        # happen to sit on extruding lines - see start_layer_speed().
+        info["start_speed_max"] = start_fastest
+        info["start_speed_mean"] = start_mean
+        info["start_speed_applied"] = (
+            None if args.start_speed is None or start_fastest is None
+            else start_fastest <= args.start_speed + 0.5)
         info["bed_temp_req"] = args.bed_temp
         # Same reasoning as temp_applied: G9111 is what the printer obeys, so
         # the check is against the gcode and not against the request.
@@ -978,6 +1052,13 @@ def main():
             print("kobra-slice: WARNUNG: --temp %d angefordert, im gcode "
                   "steht %s - der Slicer hat die Vorgabe nicht uebernommen"
                   % (args.temp, info.get("nozzle_temp", "?")), file=sys.stderr)
+
+        if info.get("start_speed_applied") is False:
+            print("kobra-slice: WARNUNG: --start-speed %g angefordert, die "
+                  "ersten %d Lagen laufen aber mit bis zu %s mm/s - die "
+                  "Drosselung greift nicht"
+                  % (args.start_speed, args.start_layers,
+                     info["start_speed_max"]), file=sys.stderr)
 
         if args.json:
             print(json.dumps(info, indent=2))
@@ -1033,6 +1114,13 @@ def main():
                 print("  start layers:     %d x %s (%d feedrates capped)"
                       % (info["start_layers"], ", ".join(bits) or "-",
                          info["start_feedrates_capped"]))
+                if info["start_speed_max"] is not None:
+                    print("  start layers:     gemessen max %s mm/s, "
+                          "im Mittel %s mm/s%s"
+                          % (info["start_speed_max"], info["start_speed_mean"],
+                             "" if info["start_speed_applied"]
+                             else "  <- --start-speed %g NICHT uebernommen"
+                                  % args.start_speed))
             if info["ironing"]:
                 print("  ironing:          top surfaces")
             if info["slow_overhangs"]:
