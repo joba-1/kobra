@@ -106,12 +106,25 @@ def layer_times(path):
 LAYER_S = layer_times(a.gcode) if a.gcode else []
 
 
-def stall_budget(layer):
+# Measured 2026-09-07 on a frame print whose every layer is geometrically
+# identical, three interleaved standard control blocks agreeing to 1.3 %.
+# Mode 4 is NOT faster than standard while mode 3 is 30 % faster than both, so
+# the label "ludicrous" is wrong, not the number - the names are ours, the
+# printer reports digits. Without this, a print switched to quiet takes twice
+# as long as its own gcode says and the budget below fires on a healthy job:
+# that is exactly what happened on 2026-09-06, layer 25.
+SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
+
+
+def stall_budget(layer, mode=2):
     """Seconds the given layer may take before it counts as hung."""
     if not LAYER_S:
         return STALL_MAX
     i = min(max(layer, 1), len(LAYER_S)) - 1
-    return LAYER_S[i] * STALL_FACTOR + STALL_MARGIN
+    # An unknown mode falls back to 1.0 rather than guessing: too generous is
+    # a late alert, too tight is a false one, and the false one is what makes
+    # an operator stop reading the mails.
+    return (LAYER_S[i] / SPEED_FACTOR.get(mode, 1.0)) * STALL_FACTOR + STALL_MARGIN
 slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label).strip("-").lower()
 EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
 MAILER = os.path.expanduser("~/bin/send-mail.py")
@@ -144,6 +157,18 @@ def run(cmd, timeout=90):
 
 def status():
     return run(["kobra", "status"], 60)
+
+
+def speed_mode(txt):
+    """The printer's speed mode from a `kobra status` block; 2 when absent.
+
+    kobra status prints the line only when the mode is NOT standard, so its
+    absence is the normal case and means 2. Reading it matters because the
+    mode multiplies every feedrate in the gcode, and the budgets below are
+    computed from the gcode.
+    """
+    m = re.search(r"speed:\s*\S+\s*\((\d+)\)", txt)
+    return int(m.group(1)) if m else 2
 
 
 def parse(txt):
@@ -397,7 +422,9 @@ elif a.gcode:
         % (a.gcode, a.stall_max))
 
 while True:
-    printer, state, layer, total = parse(status())
+    status_txt = status()
+    printer, state, layer, total = parse(status_txt)
+    mode = speed_mode(status_txt)
     now = time.time()
     now_dt = datetime.datetime.now().astimezone()
 
@@ -528,17 +555,18 @@ while True:
         alert("Kobra: %s - erste Schicht dauert zu lange" % a.label,
               "Die erste Schicht laeuft seit %.0f Minuten." % a.l1_max)
 
-    budget = stall_budget(last_layer)
+    budget = stall_budget(last_layer, mode)
     if last_layer >= 2 and now - last_layer_at > budget and once("stall"):
         alerted = True
         alert("Kobra: %s - Schichtzaehler steht (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
               "Seit %.0f Minuten keine neue Schicht - erwartet waren fuer "
-              "diese Schicht %.0f Minuten, das Budget lag bei %.0f. Der Druck "
-              "haengt vermutlich."
+              "diese Schicht %.0f Minuten (Geschwindigkeitsmodus %d, Faktor "
+              "%.3f), das Budget lag bei %.0f. Der Druck haengt vermutlich."
               % ((now - last_layer_at) / 60,
                  (LAYER_S[min(last_layer, len(LAYER_S)) - 1] / 60
-                  if LAYER_S else 0),
+                  / SPEED_FACTOR.get(mode, 1.0) if LAYER_S else 0),
+                 mode, SPEED_FACTOR.get(mode, 1.0),
                  budget / 60))
 
     # Ganz am Ende: eine haengende Kamera darf die Fehlererkennung oben nicht

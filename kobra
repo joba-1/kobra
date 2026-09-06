@@ -98,6 +98,23 @@ def read(s, timeout):
         return ("", None)
 
 
+SPEED_NAMES = {1: "quiet", 2: "standard", 3: "sport", 4: "mode4"}
+# Measured 2026-09-07 on a purpose-built frame print whose every layer is
+# geometrically identical, so the ratio of two layer times is the ratio of the
+# two modes and nothing else. Three interleaved standard control blocks agreed
+# to 1.3 %, which is what makes the numbers trustworthy despite ~12 % scatter
+# on single layers (kobra status can serve a cache up to ~5 s stale).
+#
+#   1 quiet     0.513   2 standard  1.000   3 sport  1.300   4 ???  1.006
+#
+# Mode 4 is NOT faster than standard, while mode 3 is 30 % faster than both.
+# A "ludicrous" that is slower than "sport" makes no sense, so the label is
+# what is wrong here, not the measurement - the names are ours, the printer
+# only ever reports numbers. Hence "mode4" until somebody establishes what it
+# actually does.
+SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
+
+
 def fmt(d):
     t = d.get("temp", {})
     out = "printer: %s   nozzle %s/%s C   bed %s/%s C" % (
@@ -111,6 +128,14 @@ def fmt(d):
         out += "\n  state: %s   layer %s/%s   %s%%   remain %dh%02dm" % (
             pr.get("state"), pr.get("curr_layer"), pr.get("total_layers"),
             pr.get("progress"), rt // 60, rt % 60)
+    # Only when it is NOT standard. The mode multiplies every feedrate in the
+    # gcode, so an unusual one silently invalidates any timing derived from
+    # the file - both the printer's own ETA and kobra-watch.py's stall budget.
+    # Shown as an exception rather than always, so it reads as the warning it
+    # is; kobra-watch.py parses this line and assumes standard when absent.
+    mode = d.get("print_speed_mode")
+    if mode is not None and mode != 2:
+        out += "\n  speed: %s (%s)" % (SPEED_NAMES.get(mode, "?"), mode)
     return out
 
 
