@@ -98,7 +98,7 @@ def read(s, timeout):
         return ("", None)
 
 
-SPEED_NAMES = {1: "quiet", 2: "standard", 3: "sport", 4: "mode4"}
+SPEED_NAMES = {1: "quiet", 2: "standard", 3: "sport", 4: "ludicrous"}
 # Measured 2026-09-07 on a purpose-built frame print whose every layer is
 # geometrically identical, so the ratio of two layer times is the ratio of the
 # two modes and nothing else. Three interleaved standard control blocks agreed
@@ -108,10 +108,11 @@ SPEED_NAMES = {1: "quiet", 2: "standard", 3: "sport", 4: "mode4"}
 #   1 quiet     0.513   2 standard  1.000   3 sport  1.300   4 ???  1.006
 #
 # Mode 4 is NOT faster than standard, while mode 3 is 30 % faster than both.
-# A "ludicrous" that is slower than "sport" makes no sense, so the label is
-# what is wrong here, not the measurement - the names are ours, the printer
-# only ever reports numbers. Hence "mode4" until somebody establishes what it
-# actually does.
+# It is accepted and echoed back over MQTT, so it really was set - and the
+# operator confirmed the touchscreen offers no way to select it at all. So it
+# is not a mislabelled mode but an **unimplemented** one: a protocol value
+# this firmware knows and does nothing with. The name stays; it simply has no
+# effect. Do not promise a speed-up from it.
 SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
 
 

@@ -108,9 +108,10 @@ LAYER_S = layer_times(a.gcode) if a.gcode else []
 
 # Measured 2026-09-07 on a frame print whose every layer is geometrically
 # identical, three interleaved standard control blocks agreeing to 1.3 %.
-# Mode 4 is NOT faster than standard while mode 3 is 30 % faster than both, so
-# the label "ludicrous" is wrong, not the number - the names are ours, the
-# printer reports digits. Without this, a print switched to quiet takes twice
+# Mode 4 is NOT faster than standard while mode 3 is 30 % faster than both. It
+# is accepted and echoed back, and the touchscreen offers no way to pick it -
+# an unimplemented protocol value rather than a mislabelled mode, so its factor
+# is 1.0 by measurement and not by fallback. Without this, a print switched to quiet takes twice
 # as long as its own gcode says and the budget below fires on a healthy job:
 # that is exactly what happened on 2026-09-06, layer 25.
 SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
