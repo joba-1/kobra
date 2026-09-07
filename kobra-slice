@@ -313,7 +313,12 @@ def build_process(args, workdir):
         # Duese tiefer + Bahn breiter = das Material wird in die Struktur
         # der PEI-Platte gequetscht statt lose aufgelegt.
         d["initial_layer_line_width"] = str(args.first_layer_width)
-    if not args.brim:
+    # --brim/--no-brim setzen den Rand; ohne beides gilt das Profil.
+    # Vorher wurde der Rand ohne --brim immer geloescht, so dass ein im
+    # Profil hinterlegter Wert nie wirken konnte - am 2026-09-08 belegte
+    # die Stufenreihe aber, dass PETG auf schlanken Teilen einen Rand
+    # braucht, und dann gehoert er ins Profil und nicht in jeden Aufruf.
+    if args.brim is False:
         d["brim_type"] = "no_brim"
         d["brim_width"] = "0"
     if args.walls is not None:
@@ -780,7 +785,10 @@ def main():
                          "the course of a print while the first layers were "
                          "fine - too much heat softens the filament above the "
                          "melt zone and the feeder loses its grip.")
-    ap.add_argument("--brim", action="store_true", help="keep the brim")
+    ap.add_argument("--brim", action="store_true", default=None,
+                    help="Rand erzwingen (sonst gilt der Profilwert)")
+    ap.add_argument("--no-brim", dest="brim", action="store_false",
+                    help="Rand unterdruecken, auch wenn das Profil einen hat")
     ap.add_argument("--skirt", type=int, default=0, help="skirt loops")
     ap.add_argument("--no-orient", action="store_true",
                     help="do not auto-pick the flattest orientation")
