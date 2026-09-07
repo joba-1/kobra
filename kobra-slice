@@ -785,6 +785,11 @@ def main():
                          "the course of a print while the first layers were "
                          "fine - too much heat softens the filament above the "
                          "melt zone and the feeder loses its grip.")
+    ap.add_argument("--also", action="append", default=[], metavar="STL:FILAMENT",
+                    help="weiteres Objekt mit eigenem Filament, mehrfach "
+                         "moeglich: --also fenster.stl:'joba petg "
+                         "transparent'. Der Slicer legt dann einen "
+                         "Wischturm an und wechselt im Druck das Material.")
     ap.add_argument("--brim", action="store_true", default=None,
                     help="Rand erzwingen (sonst gilt der Profilwert)")
     ap.add_argument("--no-brim", dest="brim", action="store_false",
@@ -897,6 +902,19 @@ def main():
         center = (cx, cy)
 
     stl = os.path.abspath(os.path.expanduser(args.stl))
+    # --also: weitere Objekte mit eigenem Filamentprofil. Die Slicer-CLI
+    # nimmt mehrere STL und ordnet ihnen ueber --load-filament-ids je einen
+    # Eintrag aus --load-filaments zu (1-basiert, in Reihenfolge).
+    extra_stl, extra_fil = [], []
+    for spec in args.also:
+        if ":" not in spec:
+            die("--also braucht STL:FILAMENT, bekommen: %r" % spec)
+        path, name = spec.rsplit(":", 1)
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(path):
+            die("--also: keine Datei %s" % path)
+        extra_stl.append(path)
+        extra_fil.append(name.strip())          # erst spaeter aufloesen
     if not os.path.exists(stl):
         die("no such file: " + stl)
     out = os.path.abspath(os.path.expanduser(
@@ -941,6 +959,35 @@ def main():
             set_bed_temp(fil_d, args.plate, args.bed_temp)
         filament = write_profile(fil_d, workdir, "filament")
 
+        # Zusatzfilamente denselben Weg: Vererbung aufloesen, in den
+        # Arbeitsordner schreiben. Ein roher Profilpfad wird vom Slicer
+        # nicht angenommen - die Nutzerprofile sind sparsame Overlays.
+        extra_fil_paths = []
+        for i, needle in enumerate(extra_fil):
+            d2 = resolve_profile(find_profile("filament", needle), "filament")
+            if args.bed_temp is not None:
+                set_bed_temp(d2, args.plate, args.bed_temp)
+            extra_fil_paths.append(
+                write_profile(d2, workdir, "filament_%d" % (i + 2)))
+
+        # Der Slicer verlangt, dass jede filamentbezogene Liste so viele
+        # Eintraege hat wie Filamente ("filament_is_support's count 1 not
+        # equal to filament_colour's size 2"). Die Listen stehen im
+        # FILAMENTPROFIL - jedes der beteiligten Profile traegt seine
+        # eigenen Einwertlisten, und der Slicer liest sie aus dem ersten.
+        # Deshalb das erste Profil auf die Objektzahl aufweiten.
+        if extra_fil_paths:
+            n_fil = 1 + len(extra_fil_paths)
+            for k, v in list(fil_d.items()):
+                if isinstance(v, list) and len(v) == 1:
+                    fil_d[k] = v * n_fil
+            # filament_colour fehlt in den Profilen ganz, der Slicer
+            # bildet es aus der Objektzahl und vergleicht dann gegen die
+            # aufgeweiteten Listen. Also ausdruecklich mitgeben.
+            fil_d["filament_colour"] = ["#F7E6DE", "#AEBCCE",
+                                        "#1A1A1A", "#009CBD"][:n_fil]
+            filament = write_profile(fil_d, workdir, "filament")
+
         # Bake the requested position into a copy of the mesh. It lives in
         # workdir, so the caller's STL is never touched and the copy goes away
         # with the rest of the run.
@@ -972,15 +1019,26 @@ def main():
                + ("--arrange 0 " if (args.no_arrange or center) else "--arrange 1 ")
                + ("" if args.no_orient else "--orient 1 ")
                + "--slice 0 --outputdir %s "
-                 "--load-settings %s --load-filaments %s %s" % (
-                     sh(workdir), sh(machine + ";" + proc), sh(filament),
-                     sh(stl)))
+                 "--load-settings %s --load-filaments %s%s %s" % (
+                     sh(workdir), sh(machine + ";" + proc),
+                     # Ganze Liste quoten, nicht jeden Pfad: sonst sieht die
+                     # Shell das ";" als Kommandotrenner.
+                     sh(";".join([filament] + extra_fil_paths)),
+                     (" --load-filament-ids " + sh(",".join(
+                         str(k + 1) for k in range(1 + len(extra_stl))))
+                      + " --allow-multicolor-oneplate") if extra_stl else "",
+                     # Alle STL zusammen ans Ende: durch Optionen getrennt
+                     # nimmt der Slicer nur die erste als Objekt an.
+                     " ".join(sh(x) for x in [stl] + extra_stl)))
+        if os.environ.get("KOBRA_SHOW_CMD"):
+            sys.stderr.write("CMD: " + cmd + "\n")
         r = subprocess.run(["distrobox", "enter", BOX, "--", "bash", "-lc", cmd],
                            capture_output=True, text=True)
 
         produced = os.path.join(workdir, "plate_1.gcode")
         if not os.path.exists(produced):
-            tail = (r.stderr or r.stdout or "").strip().splitlines()[-6:]
+            tail = [l for l in (r.stderr or r.stdout or "").strip().splitlines()
+                    if "lspci" not in l][-8:]
             die("slicing failed:\n  " + "\n  ".join(tail))
 
         shutil.move(produced, out)
@@ -1169,7 +1227,10 @@ def main():
                 print("  purge line:       %d Z moves raised by %s mm"
                       % (info["purge_z_shifted"], info["z_offset"]))
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        if os.environ.get("KOBRA_KEEP_WORKDIR"):
+            sys.stderr.write("workdir behalten: %s\n" % workdir)
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 def sh(s):

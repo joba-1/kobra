@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Mehrfarb-Projekt (.3mf) aus mehreren STL bauen.
+
+    kobra-3mf out.3mf teil1.stl:1 teil2.stl:2 [--vorlage projekt.3mf]
+
+Jedes Teil bekommt eine Slotnummer (1-4, wie `kobra slots`). Das Ergebnis
+laesst sich mit kobra-slice slicen wie ein STL.
+
+Warum ueber ein 3mf und nicht ueber Kommandozeilenoptionen: die
+Slicer-CLI hat zwar --load-filaments und --load-filament-ids, aber die
+Filamenteigenschaften sind intern **Vektoren ueber alle Slots** - ein
+GUI-Projekt traegt 97 solcher Listen mit je vier Eintraegen, und der
+Slicer prueft ihre Laengen gegeneinander ("filament_is_support's count 1
+not equal to filament_colour's size 2"). Einzelne Profildateien
+zusammenzustecken reicht dafuer nicht; erprobt am 2026-09-08 und
+gescheitert. Ein 3mf bringt die Vektoren fertig mit.
+
+Die Zuordnung Objekt -> Slot steht in Metadata/model_settings.config als
+<metadata key="extruder" value="N"/> je Objekt, nicht in den Optionen.
+"""
+import argparse
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import zipfile
+
+VORLAGE = os.path.expanduser("~/Nextcloud/Documents/3d/WallboxDeckel.3mf")
+CLI_PROFILE = os.path.expanduser("~/.config/kobra/profiles")
+SYS_FIL = os.path.expanduser(
+    "~/.config/AnycubicSlicerNext/system/Anycubic/filament")
+
+
+def finde_profil(needle):
+    """Filamentprofil per Namensteil, eigene Profile zuerst."""
+    import glob as _g
+    for pat in (CLI_PROFILE + "/*/filament/*.json",
+                CLI_PROFILE + "/*/filament/base/*.json",
+                SYS_FIL + "/*.json"):
+        for f in sorted(_g.glob(pat)):
+            if needle.lower() in os.path.basename(f).lower():
+                return f
+    sys.exit("kein Filamentprofil passt auf %r" % needle)
+
+
+def aufloesen(path):
+    """Sparsames Overlay mit seiner Vererbungskette verschmelzen."""
+    import json as _json
+    d = _json.load(open(path))
+    par = d.get("inherits")
+    if par:
+        q = os.path.join(SYS_FIL, par + ".json")
+        if os.path.exists(q):
+            base = aufloesen(q)
+            base.update({k: v for k, v in d.items() if k != "inherits"})
+            return base
+    return d
+
+
+def stl_lesen(p):
+    d = open(p, "rb").read()
+    if d[:5] == b"solid" and b"facet" in d[:2000]:
+        vs, tris = [], []
+        idx = {}
+        for m in re.finditer(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", d):
+            v = tuple(round(float(x), 6) for x in m.groups())
+            if v not in idx:
+                idx[v] = len(vs); vs.append(v)
+        it = re.finditer(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", d)
+        buf = []
+        for m in it:
+            buf.append(idx[tuple(round(float(x), 6) for x in m.groups())])
+            if len(buf) == 3:
+                tris.append(tuple(buf)); buf = []
+        return vs, tris
+    n = struct.unpack("<I", d[80:84])[0]
+    vs, tris, idx = [], [], {}
+    for i in range(n):
+        o = 84 + i * 50 + 12
+        t = []
+        for k in range(3):
+            v = struct.unpack("<fff", d[o + k * 12:o + 12 + k * 12])
+            v = tuple(round(x, 6) for x in v)
+            if v not in idx:
+                idx[v] = len(vs); vs.append(v)
+            t.append(idx[v])
+        tris.append(tuple(t))
+    return vs, tris
+
+
+def modell_xml(vs, tris, oid):
+    b = ['<?xml version="1.0" encoding="UTF-8"?>',
+         '<model unit="millimeter" xml:lang="en-US" '
+         'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+         ' <resources>', '  <object id="%d" type="model">' % oid, '   <mesh>',
+         '    <vertices>']
+    for x, y, z in vs:
+        b.append('     <vertex x="%g" y="%g" z="%g"/>' % (x, y, z))
+    b += ['    </vertices>', '    <triangles>']
+    for a, c, e in tris:
+        b.append('     <triangle v1="%d" v2="%d" v3="%d"/>' % (a, c, e))
+    b += ['    </triangles>', '   </mesh>', '  </object>', ' </resources>',
+          ' <build>', '  <item objectid="%d"/>' % oid, ' </build>', '</model>']
+    return "\n".join(b)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("teile", nargs="+", metavar="STL:SLOT")
+    ap.add_argument("--filament", action="append", default=[],
+                    metavar="SLOT:NAME",
+                    help="Filamentprofil je Slot setzen, mehrfach moeglich: "
+                         "--filament 3:'joba petg creme'. Ohne Angabe "
+                         "bleiben die Profile der Vorlage stehen.")
+    ap.add_argument("--process", default="joba CLI-Werte",
+                    help="Prozessprofil, dessen Werte uebernommen werden "
+                         "(Vorgabe: %(default)s). Sonst gelten die der "
+                         "Vorlage, und die kennen weder Rand noch erste "
+                         "Schicht 0.3 mm.")
+    ap.add_argument("--vorlage", default=VORLAGE,
+                    help="3mf, dessen Filament- und Druckeinstellungen "
+                         "uebernommen werden (Vorgabe: %(default)s)")
+    a = ap.parse_args()
+
+    teile = []
+    for spec in a.teile:
+        if ":" not in spec:
+            sys.exit("Teil braucht STL:SLOT, bekommen: %r" % spec)
+        p, s = spec.rsplit(":", 1)
+        p = os.path.abspath(os.path.expanduser(p))
+        if not os.path.exists(p):
+            sys.exit("keine Datei: " + p)
+        if s not in "1234" or len(s) != 1:
+            sys.exit("Slot muss 1-4 sein, bekommen: %r" % s)
+        teile.append((p, int(s)))
+
+    if not os.path.exists(a.vorlage):
+        sys.exit("Vorlage fehlt: " + a.vorlage)
+
+    tmp = tempfile.mkdtemp(prefix="kobra-3mf-")
+    try:
+        with zipfile.ZipFile(a.vorlage) as z:
+            z.extractall(tmp)
+        # Modelle der Vorlage weg, eigene hinein
+        objdir = os.path.join(tmp, "3D", "Objects")
+        shutil.rmtree(objdir, ignore_errors=True)
+        os.makedirs(objdir, exist_ok=True)
+
+        # Alle Meshes direkt in 3dmodel.model. Ausgelagerte Objektdateien
+        # brauchen zusaetzlich eine Deklaration im Hauptmodell, sonst:
+        # "can not find object id N to builditem".
+        objekte = []
+        res, build = [], []
+        plate_x, plate_y = 125.0, 90.0     # Plattenmitte, Teile nach hinten
+        for i, (p_, slot) in enumerate(teile):
+            oid = i + 2
+            vs, tris = stl_lesen(p_)
+            # Auf die Platte schieben: die STL liegen um ihren eigenen
+            # Ursprung, der Slicer verlangt aber Modelle im Druckraum
+            # ("Nothing to be sliced ... no object is fully inside").
+            xs = [v[0] for v in vs]; ys = [v[1] for v in vs]
+            zs = [v[2] for v in vs]
+            dx = plate_x - (min(xs) + max(xs)) / 2
+            dy = plate_y - (min(ys) + max(ys)) / 2
+            dz = -min(zs)
+            vs = [(v[0] + dx, v[1] + dy, v[2] + dz) for v in vs]
+            plate_y += (max(ys) - min(ys)) + 8      # naechstes Teil dahinter
+            res.append('  <object id="%d" type="model">' % oid)
+            res.append('   <mesh>')
+            res.append('    <vertices>')
+            for x, y, z in vs:
+                res.append('     <vertex x="%g" y="%g" z="%g"/>' % (x, y, z))
+            res.append('    </vertices>')
+            res.append('    <triangles>')
+            for a_, c_, e_ in tris:
+                res.append('     <triangle v1="%d" v2="%d" v3="%d"/>'
+                           % (a_, c_, e_))
+            res.append('    </triangles>')
+            res.append('   </mesh>')
+            res.append('  </object>')
+            build.append('  <item objectid="%d" transform="1 0 0 0 1 0 0 0 1 '
+                         '0 0 0"/>' % oid)
+            objekte.append((oid, os.path.basename(p_), slot))
+            print("  Objekt %d: %-28s Slot %d  (%d Dreiecke)"
+                  % (oid, os.path.basename(p_), slot, len(tris)))
+
+        # Zuordnung Objekt -> Slot
+        ms = ['<?xml version="1.0" encoding="UTF-8"?>', '<config>']
+        for oid, nm, slot in objekte:
+            ms += ['  <object id="%d">' % oid,
+                   '    <metadata key="name" value="%s"/>' % nm,
+                   '    <metadata key="extruder" value="%d"/>' % slot,
+                   '    <part id="1" subtype="normal_part">',
+                   '      <metadata key="name" value="%s"/>' % nm,
+                   '    </part>', '  </object>']
+        ms += ['  <plate>', '    <metadata key="plater_id" value="1"/>']
+        for oid, _, _ in objekte:
+            ms += ['    <model_instance>',
+                   '      <metadata key="object_id" value="%d"/>' % oid,
+                   '      <metadata key="instance_id" value="0"/>',
+                   '    </model_instance>']
+        ms += ['  </plate>', '</config>']
+        open(os.path.join(tmp, "Metadata", "model_settings.config"),
+             "w").write("\n".join(ms))
+
+        # 3dmodel.model mit allen Meshes
+        dm = ['<?xml version="1.0" encoding="UTF-8"?>',
+              '<model unit="millimeter" xml:lang="en-US" '
+              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/'
+              '2015/02">', ' <resources>'] + res + [' </resources>',
+              ' <build>'] + build + [' </build>', '</model>']
+        open(os.path.join(tmp, "3D", "3dmodel.model"), "w").write(
+            "\n".join(dm))
+        rel = os.path.join(tmp, "3D", "_rels", "3dmodel.model.rels")
+        if os.path.exists(rel):
+            os.remove(rel)
+
+        # Vorschaubilder der Vorlage taeuschen sonst ein fremdes Teil vor
+        for f in ("plate_1.png", "plate_1_small.png", "plate_no_light_1.png",
+                  "top_1.png", "pick_1.png"):
+            q = os.path.join(tmp, "Metadata", f)
+            if os.path.exists(q):
+                os.remove(q)
+
+        # Filamentprofile je Slot ersetzen. Im 3mf sind alle
+        # Filamenteigenschaften Vektoren ueber die vier Slots - es genuegt
+        # also nicht, einen Namen zu tauschen, jeder Wert muss an seiner
+        # Position stehen.
+        if a.filament:
+            import json as _json
+            cfg = os.path.join(tmp, "Metadata", "project_settings.config")
+            d = _json.load(open(cfg))
+            for spec in a.filament:
+                if ":" not in spec:
+                    sys.exit("--filament braucht SLOT:NAME: %r" % spec)
+                sl, name = spec.split(":", 1)
+                i_ = int(sl) - 1
+                src = finde_profil(name.strip())
+                fd = aufloesen(src)
+                for k, v in fd.items():
+                    if k in ("name", "inherits", "from", "type",
+                             "filament_settings_id", "compatible_printers"):
+                        continue
+                    cur = d.get(k)
+                    if isinstance(cur, list) and len(cur) == 4:
+                        cur[i_] = v[0] if isinstance(v, list) and v else v
+                if isinstance(d.get("filament_settings_id"), list):
+                    d["filament_settings_id"][i_] = fd.get("name", name)
+                print("  Slot %s: %s" % (sl, fd.get("name", name)))
+            _json.dump(d, open(cfg, "w"), indent=4, ensure_ascii=False)
+
+        # Prozesswerte aus dem eigenen Profil uebernehmen: Rand, erste
+        # Schicht, Geschwindigkeiten. Skalare, keine Slot-Vektoren.
+        if a.process:
+            import json as _json, glob as _g
+            cand = [f for f in _g.glob(CLI_PROFILE + "/*/process/*.json")
+                    if a.process.lower() in os.path.basename(f).lower()]
+            if not cand:
+                sys.exit("kein Prozessprofil passt auf %r" % a.process)
+            pd = _json.load(open(cand[0]))
+            cfg = os.path.join(tmp, "Metadata", "project_settings.config")
+            d = _json.load(open(cfg))
+            n = 0
+            for k, v in pd.items():
+                if k in ("name", "inherits", "from", "type", "version",
+                         "print_settings_id", "is_custom_defined",
+                         "compatible_printers"):
+                    continue
+                if not isinstance(d.get(k), list):
+                    d[k] = v; n += 1
+            _json.dump(d, open(cfg, "w"), indent=4, ensure_ascii=False)
+            print("  Prozess: %s (%d Werte)"
+                  % (os.path.basename(cand[0]).split(" - ")[-1][:-5], n))
+
+        out = os.path.abspath(os.path.expanduser(a.out))
+        files = [os.path.relpath(os.path.join(r, n), tmp)
+                 for r, _, ns in os.walk(tmp) for n in ns]
+        files.sort(key=lambda p: (p != "[Content_Types].xml", p))
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in files:
+                z.write(os.path.join(tmp, f), f)
+        print("  geschrieben: %s" % out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
