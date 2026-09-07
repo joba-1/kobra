@@ -42,6 +42,11 @@ ap.add_argument("--l1-shots", type=int, default=0, metavar="N",
                 help="take N chamber snapshots during layer 1 and mail them "
                      "once layer 2 starts (0 = off)")
 ap.add_argument("--job", default="", help="gcode name, logged only")
+ap.add_argument("--no-done-mail", action="store_true",
+                help="stay silent when the print finishes cleanly. The "
+                     "completion mail is ON by default: a run that ends "
+                     "without any alert used to send nothing at all, which "
+                     "is indistinguishable from a watchdog that died")
 ap.add_argument("--gcode", default="", metavar="PATH",
                 help="the sliced file, to derive a per-layer stall budget "
                      "from instead of the flat --stall-max. Strongly "
@@ -525,12 +530,19 @@ while True:
             log("print finished after %.1f min (layer %d/%d)%s"
                 % ((now - t0) / 60, last_layer, last_total,
                    " - with alerts along the way" if alerted else ""))
-            if alerted:
+            # Sent for a clean run too, since 2026-09-07. Silence on
+            # success was meant to avoid noise, but one mail per print is not
+            # noise - and "no mail" was ambiguous in the worst way: it looked
+            # identical to a watchdog that had quietly died, which is the one
+            # failure this tool exists to prevent.
+            if not a.no_done_mail:
                 send_mail("Kobra: %s fertig (Schicht %d/%d)"
                           % (a.label, last_layer, last_total),
-                          "Der Druck ist durchgelaufen. Unterwegs gab es "
-                          "Meldungen - siehe die frueheren Mails und "
-                          "%s.\n\n" % LOG + status())
+                          ("Der Druck ist durchgelaufen. Unterwegs gab es "
+                           "Meldungen - siehe die frueheren Mails und %s.\n\n"
+                           % LOG if alerted else
+                           "Der Druck ist ohne Zwischenfall durchgelaufen "
+                           "(%.1f min).\n\n" % ((now - t0) / 60)) + status())
             sys.exit(1 if alerted else 0)
         alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
