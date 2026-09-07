@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Profile zwischen GUI und CLI vergleichen und gezielt uebernehmen.
+
+    kobra-profiles list              vorhandene Profile auflisten
+    kobra-profiles diff              Unterschiede zeigen
+    kobra-profiles diff NAME         nur ein Profil
+    kobra-profiles pull [NAME]       GUI -> CLI uebernehmen
+    kobra-profiles push [NAME]       CLI -> GUI uebernehmen
+    kobra-profiles init              CLI-Verzeichnis aus der GUI anlegen
+
+NAME ist immer ein Namensteil eines Profils, kein Profilsatz zum Umschalten
+- "creme" trifft das Cremeprofil, ohne NAME gelten alle. Welche Namen es
+gibt, zeigt "list".
+
+Warum getrennt: die GUI schreibt beim Beenden ihren gesamten Zustand
+zurueck und hat dabei schon Eintraege verworfen, die die CLI gesetzt hatte
+(presets.print und presets.filaments, 2026-09-07). Ein gemeinsamer Ordner
+heisst, dass jeder GUI-Lauf still in die Grundlage der CLI schreibt - und
+dass ein Fehlgriff in der Oberflaeche unbemerkt in jeden Druck geraet.
+
+Getrennt heisst nicht abgekoppelt: was sich in der GUI bequemer einstellen
+laesst, wird dort eingestellt und hier bewusst uebernommen. Der Unterschied
+ist, dass die Uebernahme sichtbar und gewollt ist.
+
+kobra-slice liest KOBRA_PROFILE_DIR, sonst das Verzeichnis der GUI.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+
+GUI = os.path.expanduser("~/.config/AnycubicSlicerNext/user")
+CLI = os.path.expanduser(os.environ.get(
+    "KOBRA_PROFILE_DIR", "~/.config/kobra/profiles"))
+KINDS = ("filament", "process", "machine")
+# Verwaltungsfelder: unterscheiden sich staendig und sagen nichts ueber den
+# Druck aus. Ein Diff, der sie zeigt, wird ignoriert statt gelesen.
+NOISE = {"version", "is_custom_defined", "from", "setting_id",
+         "instantiation", "updated_time", "sync_info", "user_id", "base_id"}
+
+
+def profiles(root):
+    """{(art, name): pfad} ueber alle Konten und deren base/."""
+    out = {}
+    if not os.path.isdir(root):
+        return out
+    for acct in sorted(os.listdir(root)):
+        for kind in KINDS:
+            for sub in (os.path.join(root, acct, kind),
+                        os.path.join(root, acct, kind, "base")):
+                if not os.path.isdir(sub):
+                    continue
+                for f in sorted(os.listdir(sub)):
+                    if f.endswith(".json"):
+                        out[(kind, f[:-5])] = os.path.join(sub, f)
+    return out
+
+
+def load(path):
+    try:
+        d = json.load(open(path))
+    except (OSError, ValueError) as e:
+        return None, str(e)
+    return {k: v for k, v in d.items() if k not in NOISE}, None
+
+
+def diff_one(a, b):
+    ka, kb = set(a), set(b)
+    return ([(k, a[k], b.get(k)) for k in sorted(ka & kb) if a[k] != b[k]],
+            sorted(ka - kb), sorted(kb - ka))
+
+
+def cmd_list(args):
+    g, c = profiles(GUI), profiles(CLI)
+    keys = sorted(set(g) | set(c))
+    if args.name:
+        keys = [k for k in keys if args.name.lower() in k[1].lower()]
+    if not keys:
+        print("  keine Profile gefunden")
+        return
+    breite = max(len(k[1]) for k in keys)
+    print("  %-9s %-*s  %s" % ("Art", breite, "Name", "vorhanden in"))
+    for kind, name in keys:
+        wo = ("GUI+CLI" if (kind, name) in g and (kind, name) in c
+              else "nur GUI" if (kind, name) in g else "nur CLI")
+        # Der Kurzname hinter " - " ist das, was man ueblicherweise tippt
+        kurz = name.split(" - ")[-1] if " - " in name else name
+        print("  %-9s %-*s  %-8s  kurz: %s" % (kind, breite, name, wo, kurz))
+
+
+def cmd_diff(args):
+    g, c = profiles(GUI), profiles(CLI)
+    if not c:
+        sys.exit("CLI-Verzeichnis %s ist leer - erst 'kobra-profiles init'" % CLI)
+    keys = sorted(set(g) | set(c))
+    if args.name:
+        keys = [k for k in keys if args.name.lower() in k[1].lower()]
+        if not keys:
+            sys.exit("kein Profil passt auf %r" % args.name)
+    n = 0
+    for key in keys:
+        kind, name = key
+        if key not in c:
+            print("  nur GUI   %-9s %s" % (kind, name)); n += 1; continue
+        if key not in g:
+            print("  nur CLI   %-9s %s" % (kind, name)); n += 1; continue
+        da, ea = load(g[key])
+        db, eb = load(c[key])
+        if ea or eb:
+            print("  FEHLER    %-9s %s: %s" % (kind, name, ea or eb)); n += 1; continue
+        ch, only_g, only_c = diff_one(da, db)
+        if not (ch or only_g or only_c):
+            continue
+        n += 1
+        print("\n  %s  %s" % (kind, name))
+        for k, vg, vc in ch:
+            print("      %-34s GUI %-18s CLI %s" % (k, vg, vc))
+        for k in only_g:
+            print("      %-34s GUI %-18s CLI -" % (k, da[k]))
+        for k in only_c:
+            print("      %-34s GUI %-18s CLI %s" % (k, "-", db[k]))
+    if not n:
+        print("  keine Unterschiede")
+    return n
+
+
+def copy(src_root, dst_root, name, label):
+    src, dst = profiles(src_root), profiles(dst_root)
+    keys = [k for k in src if not name or name.lower() in k[1].lower()]
+    if not keys:
+        sys.exit("kein Profil passt auf %r" % name)
+    for key in sorted(keys):
+        s = src[key]
+        # Zielpfad an der Struktur der Quelle ausrichten
+        rel = os.path.relpath(s, src_root)
+        d = os.path.join(dst_root, rel)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        gleich = key in dst and load(s)[0] == load(dst[key])[0]
+        shutil.copy2(s, d)
+        info = s[:-5] + ".info"
+        if os.path.exists(info):
+            shutil.copy2(info, d[:-5] + ".info")
+        print("  %-9s %-9s %s" % ("unveraendert" if gleich else label,
+                                  key[0], key[1]))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c, h in (("list", "Profile auflisten"),
+                 ("diff", "Unterschiede zeigen"),
+                 ("pull", "GUI -> CLI"), ("push", "CLI -> GUI")):
+        s = sub.add_parser(c, help=h)
+        s.add_argument("name", nargs="?", help="Namensteil, sonst alle")
+    sub.add_parser("init", help="CLI-Verzeichnis aus der GUI anlegen")
+    a = ap.parse_args()
+
+    print("GUI: %s\nCLI: %s\n" % (GUI, CLI))
+    if a.cmd == "list":
+        cmd_list(a)
+    elif a.cmd == "init":
+        if os.path.isdir(CLI) and os.listdir(CLI):
+            sys.exit("%s ist nicht leer - benutze pull" % CLI)
+        shutil.copytree(GUI, CLI, dirs_exist_ok=True)
+        print("  angelegt aus der GUI-Konfiguration")
+    elif a.cmd == "diff":
+        sys.exit(0 if cmd_diff(a) == 0 else 1)
+    elif a.cmd == "pull":
+        copy(GUI, CLI, a.name, "GUI->CLI")
+    elif a.cmd == "push":
+        copy(CLI, GUI, a.name, "CLI->GUI")
+
+
+if __name__ == "__main__":
+    main()

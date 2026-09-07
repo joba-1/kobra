@@ -20,7 +20,21 @@ import sys
 import tempfile
 
 SYS = os.path.expanduser("~/.config/AnycubicSlicerNext/system/Anycubic")
-USERS = os.path.expanduser("~/.config/AnycubicSlicerNext/user")
+# Profilverzeichnis der CLI. Getrennt von dem der GUI, weil die GUI beim
+# Beenden ihren gesamten Zustand zurueckschreibt - sie hat dabei schon
+# Eintraege verworfen, die hier gesetzt waren. Ein gemeinsamer Ordner
+# bedeutet, dass jeder GUI-Lauf still in die Grundlage der CLI schreibt.
+# KOBRA_PROFILE_DIR zeigt auf ein anderes Verzeichnis; ohne die Variable
+# bleibt es beim Ordner der GUI, damit bestehende Aufrufe unveraendert
+# funktionieren.
+# Vorgabe ist das eigene Verzeichnis, sobald es existiert - eine
+# Umgebungsvariable als einzige Absicherung waere eine stille Falle: sie
+# greift bei "ssh job6 kobra-slice ..." nicht, und die CLI liefe dann
+# unbemerkt wieder auf den Profilen der GUI.
+_CLI_PROFILES = os.path.expanduser("~/.config/kobra/profiles")
+USERS = os.path.expanduser(os.environ.get("KOBRA_PROFILE_DIR")
+                           or (_CLI_PROFILES if os.path.isdir(_CLI_PROFILES)
+                               else "~/.config/AnycubicSlicerNext/user"))
 MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.10"
 
 PLATE = 250.0
