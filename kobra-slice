@@ -734,7 +734,7 @@ def main():
     ap.add_argument("--max-speed", type=float, default=60,
                     help="cap all print speeds (mm/s); 0 = leave profile alone")
     ap.add_argument("--filament",
-                    default="GEEETECH PETG BTBD072BN @Anycubic Kobra S1 0.4 nozzle - joba transparent",
+                    default="GEEETECH PETG BTBD072BN @Anycubic Kobra S1 0.4 nozzle - joba petg transparent",
                     help="filament profile substring, e.g. 'Geeetech PETG'")
     ap.add_argument("--process", default="0.20mm Standard @Anycubic Kobra S1 0.4",
                     help="process profile substring")
