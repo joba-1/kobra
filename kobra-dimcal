@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Dimensional calibration for a filament: print rings, measure, get the rule.
+
+    kobra-dimcal print   --filament "joba schwarz" [--slot 2]
+    kobra-dimcal analyse measurements.csv
+
+Answers the two questions any fit depends on:
+
+  * how much smaller than modelled does a bore come out, and
+  * is that offset a CONSTANT in mm or PROPORTIONAL to the size?
+
+Those predict different things and no single-diameter test can tell them
+apart. The plate prints concentric rings at 10, 20, 40 and 70 mm bore: at
+10 mm a 0.43 mm constant and a 0.55 % proportional differ by 0.38 mm, which
+any caliper resolves, while at 70 mm they agree and tie back to earlier
+measurements. Two identical sets sit diagonally opposite on the plate, which
+costs nothing and also reports repeatability and any position dependence.
+
+Measuring BOTH bore and outer diameter is what separates the two physical
+causes, and they are corrected differently:
+
+    shrinkage      pulls both surfaces toward the centre
+    wall too thick pushes each surface outward from mid-wall
+
+They add on the bore and partly cancel outside, which is why a hole shrinks
+about twice as much as an outer diameter. Bore alone cannot tell them apart.
+
+CSV format - one row per ring, both sets, header included:
+
+    set,nominal_bore,bore,outer
+    front-left,10,9.62,13.75
+    front-left,20,19.55,23.80
+    ...
+
+Measure gently: a 2 mm PETG wall springs under caliper pressure and then
+reads small. Measure twice rotated ~60 deg if you can - printed rings go
+slightly oval and the Z seam is a local bulge; add both rows, the analysis
+averages them.
+"""
+import argparse
+import csv
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCAD = os.path.join(HERE, "dimcal.scad")
+WALL = 2.0
+BORES = (10, 20, 40, 70)
+
+
+def build_stl(out):
+    """Render the plate on job4 - OpenSCAD segfaults on job6 (see SkillKobra)."""
+    subprocess.run(["scp", "-q", SCAD, "job4:/tmp/dimcal.scad"], check=True)
+    subprocess.run(["ssh", "job4",
+                    "QT_QPA_PLATFORM=offscreen openscad -o /tmp/dimcal.stl "
+                    "/tmp/dimcal.scad"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["scp", "-q", "job4:/tmp/dimcal.stl", out], check=True)
+    return out
+
+
+def cmd_print(a):
+    stl = build_stl("/tmp/dimcal.stl")
+    gcode = "/tmp/dimcal.gcode"
+    # --no-arrange because the two sets must land on their plate coordinates;
+    # the arranger would recentre them and the position comparison would be
+    # meaningless. The first-layer recipe is the one calibrated for this
+    # machine - a calibration plate that lifts measures nothing.
+    cmd = ["kobra-slice", stl, "-o", gcode,
+           "--filament", a.filament, "--z-offset", "0.10", "--layer", "0.2",
+           "--walls", "6", "--no-arrange", "--no-orient",
+           "--first-layer-height", "0.3", "--bed-temp", str(a.bed_temp),
+           "--start-layers", "2", "--start-speed", "30",
+           "--start-temp", str(a.start_temp), "--timelapse", "0"]
+    print(" ".join(cmd))
+    if subprocess.run(cmd).returncode:
+        sys.exit("slicing failed")
+    if a.no_print:
+        return
+    subprocess.run(["kobra-print", gcode, "--slot", str(a.slot),
+                    "--no-level", "--name", "DimCal.gcode"], check=True)
+    subprocess.run(["kobra-watch.py", "--label", "DimCal", "--job",
+                    "DimCal.gcode", "--gcode", gcode,
+                    "--init-max", "25", "--l1-max", "25"])
+
+
+def cmd_analyse(a):
+    rows = []
+    with open(a.csv) as fh:
+        for r in csv.DictReader(fh):
+            rows.append((r["set"].strip(), float(r["nominal_bore"]),
+                         float(r["bore"]), float(r["outer"])))
+    if not rows:
+        sys.exit("no rows")
+
+    # average repeated measurements of the same ring
+    agg = {}
+    for s, nb, b, o in rows:
+        agg.setdefault((s, nb), []).append((b, o))
+    print("%-12s %7s %8s %8s %8s %8s %7s"
+          % ("Satz", "Soll", "Bohrung", "d Bohr", "d aussen", "Wand", "d mitte"))
+    pts = []
+    for (s, nb), v in sorted(agg.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        b = sum(x for x, _ in v) / len(v)
+        o = sum(y for _, y in v) / len(v)
+        no = nb + 2 * WALL
+        wall = (o - b) / 2
+        dmid = (o + b) / 2 - (no + nb) / 2
+        pts.append((s, nb, b - nb, o - no, wall, dmid))
+        print("%-12s %7.2f %8.2f %+8.2f %+8.2f %8.2f %+7.2f"
+              % (s, nb, b, b - nb, o - no, wall, dmid))
+
+    print("\n--- konstant oder proportional? ---")
+    print("%-7s %9s %11s %11s" % ("Soll", "d Bohrung", "als Prozent", "je Satz"))
+    by_bore = {}
+    for s, nb, db, do, w, dm in pts:
+        by_bore.setdefault(nb, []).append((s, db))
+    for nb in sorted(by_bore):
+        v = by_bore[nb]
+        mean = sum(d for _, d in v) / len(v)
+        spread = max(d for _, d in v) - min(d for _, d in v)
+        print("%-7.0f %+9.3f %10.3f %% %10.3f" % (nb, mean, 100 * mean / nb, spread))
+
+    small = [d for nb, v in by_bore.items() if nb <= 20 for _, d in v]
+    large = [d for nb, v in by_bore.items() if nb >= 40 for _, d in v]
+    if small and large:
+        ms, ml = sum(small) / len(small), sum(large) / len(large)
+        print("\nklein (<=20 mm): %+.3f mm   gross (>=40 mm): %+.3f mm" % (ms, ml))
+        if abs(ms - ml) < 0.08:
+            print("-> praktisch gleich: der Versatz ist KONSTANT, %+.2f mm auf "
+                  "jeden Durchmesser." % ((ms + ml) / 2))
+        elif abs(ms) < abs(ml) * 0.5:
+            print("-> waechst mit dem Durchmesser: PROPORTIONAL, rechne mit "
+                  "%.2f %% Schwindung." % (-100 * ml / 55))
+        else:
+            print("-> weder klar konstant noch klar proportional. Vermutlich "
+                  "beides: eine Schwindung plus ein von der Kruemmung "
+                  "abhaengiger Anteil, der kleine Bohrungen zusaetzlich "
+                  "verengt. Nimm die Tabelle oben als Nachschlagewerk statt "
+                  "einer Formel.")
+
+    ws = [w for _, _, _, _, w, _ in pts]
+    print("\nWand im Mittel %.2f mm (Soll %.2f, %+.2f) - das ist der "
+          "Extrusionsanteil;" % (sum(ws) / len(ws), WALL, sum(ws) / len(ws) - WALL))
+    dms = [dm for _, _, _, _, _, dm in pts]
+    print("Mittendurchmesser %+.2f mm - das ist der Schwindungsanteil."
+          % (sum(dms) / len(dms)))
+
+    sets = sorted({s for s, _, _, _, _, _ in pts})
+    if len(sets) > 1:
+        print("\n--- Ortsabhaengigkeit ---")
+        for s in sets:
+            v = [db for ss, _, db, _, _, _ in pts if ss == s]
+            print("  %-12s Bohrung im Mittel %+.3f mm" % (s, sum(v) / len(v)))
+        print("  Ein deutlicher Unterschied hier heisst: die Platte, nicht "
+              "das Material.")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Dimensional calibration: print rings, measure, get the rule.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("print", help="render, slice and start the plate")
+    p.add_argument("--filament", required=True,
+                   help="filament profile substring, e.g. 'joba schwarz'")
+    p.add_argument("--slot", type=int, default=2)
+    p.add_argument("--bed-temp", type=float, default=85)
+    p.add_argument("--start-temp", type=float, default=270)
+    p.add_argument("--no-print", action="store_true",
+                   help="slice only, do not start")
+    p.set_defaults(func=cmd_print)
+
+    p = sub.add_parser("analyse", help="crunch the caliper measurements")
+    p.add_argument("csv")
+    p.set_defaults(func=cmd_analyse)
+
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()
