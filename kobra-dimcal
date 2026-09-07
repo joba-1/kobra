@@ -122,23 +122,58 @@ def cmd_analyse(a):
         spread = max(d for _, d in v) - min(d for _, d in v)
         print("%-7.0f %+9.3f %10.3f %% %10.3f" % (nb, mean, 100 * mean / nb, spread))
 
-    small = [d for nb, v in by_bore.items() if nb <= 20 for _, d in v]
-    large = [d for nb, v in by_bore.items() if nb >= 40 for _, d in v]
-    if small and large:
-        ms, ml = sum(small) / len(small), sum(large) / len(large)
-        print("\nklein (<=20 mm): %+.3f mm   gross (>=40 mm): %+.3f mm" % (ms, ml))
-        if abs(ms - ml) < 0.08:
-            print("-> praktisch gleich: der Versatz ist KONSTANT, %+.2f mm auf "
-                  "jeden Durchmesser." % ((ms + ml) / 2))
-        elif abs(ms) < abs(ml) * 0.5:
-            print("-> waechst mit dem Durchmesser: PROPORTIONAL, rechne mit "
-                  "%.2f %% Schwindung." % (-100 * ml / 55))
-        else:
-            print("-> weder klar konstant noch klar proportional. Vermutlich "
-                  "beides: eine Schwindung plus ein von der Kruemmung "
-                  "abhaengiger Anteil, der kleine Bohrungen zusaetzlich "
-                  "verengt. Nimm die Tabelle oben als Nachschlagewerk statt "
-                  "einer Formel.")
+    # The wall thickness is the same on every ring by construction, so its
+    # scatter IS the measurement uncertainty, read straight off the data. Each
+    # wall is (outer - bore)/2, so a per-diameter reading error s shows up
+    # there as 0.71*s; divide back out.
+    #
+    # Then fit both laws and compare their residuals AGAINST that noise,
+    # instead of eyeballing small-vs-large. An earlier cut announced
+    # "PROPORTIONAL, 0.91 %" from four points of which one flatly contradicted
+    # the law, because it only compared two group averages (2026-09-07).
+    ws_all = [w for _, _, _, _, w, _ in pts]
+    sigma = ((max(ws_all) - min(ws_all)) / 2) / 0.707 if len(ws_all) > 1 else 0.0
+
+    obs = [(nb, db) for _, nb, db, _, _, _ in pts]
+    k_const = sum(db for _, db in obs) / len(obs)
+    k_prop = sum(db / nb for nb, db in obs) / len(obs)
+    res_c = max(abs(db - k_const) for _, db in obs)
+    res_p = max(abs(db - k_prop * nb) for nb, db in obs)
+
+    print("\n--- welches Gesetz? ---")
+    print("Ablesefehler aus der Wandstreuung geschaetzt: +/-%.2f mm je Mass" % sigma)
+    print("%-16s %-22s %s" % ("Modell", "Parameter", "groesste Abweichung"))
+    print("%-16s %-22s %.2f mm" % ("konstant", "%+.2f mm" % k_const, res_c))
+    print("%-16s %-22s %.2f mm" % ("proportional", "%.2f %%" % (100 * k_prop), res_p))
+    print()
+    print("%-7s %9s %11s %11s" % ("Soll", "gemessen", "konstant", "proportional"))
+    for nb, db in sorted(obs):
+        print("%-7.0f %+9.2f %+11.2f %+11.2f" % (nb, db, k_const, k_prop * nb))
+
+    tol = max(2 * sigma, 0.05)
+    ok_c, ok_p = res_c <= tol, res_p <= tol
+    print()
+    if ok_c and not ok_p:
+        print("-> KONSTANT: %+.2f mm auf jeden Durchmesser." % k_const)
+    elif ok_p and not ok_c:
+        print("-> PROPORTIONAL: %.2f %% des Durchmessers." % (100 * k_prop))
+    elif ok_c and ok_p:
+        print("-> Beide Modelle passen innerhalb des Ablesefehlers. Die "
+              "Durchmesser liegen\n   zu dicht beieinander, um sie zu trennen "
+              "- oder es wurde zu ungenau gemessen.")
+    else:
+        print("-> KEINES der beiden passt (beide reissen den Ablesefehler von "
+              "+/-%.2f mm).\n"
+              "   Entweder steckt mehr dahinter als eine einzelne Groesse - "
+              "etwa ein von der\n"
+              "   Kruemmung abhaengiger Anteil, der kleine Bohrungen zusaetzlich "
+              "verengt -\n"
+              "   oder die Messung traegt nicht. Nimm die Tabelle als "
+              "Nachschlagewerk, und\n"
+              "   hole eine Zahl lieber funktional: gestaffelte Bohrungen gegen "
+              "EINE Welle,\n"
+              "   der Uebergang Presssitz -> Schiebesitz gibt das Mass ohne "
+              "Messschieber." % tol)
 
     ws = [w for _, _, _, _, w, _ in pts]
     print("\nWand im Mittel %.2f mm (Soll %.2f, %+.2f) - das ist der "
