@@ -98,6 +98,24 @@ def read(s, timeout):
         return ("", None)
 
 
+SPEED_NAMES = {1: "quiet", 2: "standard", 3: "sport", 4: "ludicrous"}
+# Measured 2026-09-07 on a purpose-built frame print whose every layer is
+# geometrically identical, so the ratio of two layer times is the ratio of the
+# two modes and nothing else. Three interleaved standard control blocks agreed
+# to 1.3 %, which is what makes the numbers trustworthy despite ~12 % scatter
+# on single layers (kobra status can serve a cache up to ~5 s stale).
+#
+#   1 quiet     0.513   2 standard  1.000   3 sport  1.300   4 ???  1.006
+#
+# Mode 4 is NOT faster than standard, while mode 3 is 30 % faster than both.
+# It is accepted and echoed back over MQTT, so it really was set - and the
+# operator confirmed the touchscreen offers no way to select it at all. So it
+# is not a mislabelled mode but an **unimplemented** one: a protocol value
+# this firmware knows and does nothing with. The name stays; it simply has no
+# effect. Do not promise a speed-up from it.
+SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
+
+
 def fmt(d):
     t = d.get("temp", {})
     out = "printer: %s   nozzle %s/%s C   bed %s/%s C" % (
@@ -111,6 +129,14 @@ def fmt(d):
         out += "\n  state: %s   layer %s/%s   %s%%   remain %dh%02dm" % (
             pr.get("state"), pr.get("curr_layer"), pr.get("total_layers"),
             pr.get("progress"), rt // 60, rt % 60)
+    # Only when it is NOT standard. The mode multiplies every feedrate in the
+    # gcode, so an unusual one silently invalidates any timing derived from
+    # the file - both the printer's own ETA and kobra-watch.py's stall budget.
+    # Shown as an exception rather than always, so it reads as the warning it
+    # is; kobra-watch.py parses this line and assumes standard when absent.
+    mode = d.get("print_speed_mode")
+    if mode is not None and mode != 2:
+        out += "\n  speed: %s (%s)" % (SPEED_NAMES.get(mode, "?"), mode)
     return out
 
 
@@ -230,6 +256,28 @@ def cmd_watch():
                               % (ts, n, tn, b, tb))
 
             if top == "info/report":
+                # Fans, because "why is something blowing?" is a real question
+                # and the answer is not always the print: the cooldown block
+                # kobra-slice appends runs the side fan for minutes AFTER the
+                # last layer, while the job still reports busy. Reported on
+                # change only, like everything else here.
+                fkey = (d.get("fan_speed_pct"), d.get("aux_fan_speed_pct"),
+                        d.get("box_fan_level"))
+                if fkey != (None, None, None) and changed("fans", fkey):
+                    # box_fan_level is a percentage too, despite the name:
+                    # setting it to 37 reads back as 37, no quantisation
+                    # (measured 2026-09-06). Only the field name says "level".
+                    print("%s fans  part %s%%  aux %s%%  box %s%%"
+                          % (ts, d.get("fan_speed_pct"),
+                             d.get("aux_fan_speed_pct"),
+                             d.get("box_fan_level")))
+                skey = d.get("print_speed_mode")
+                if skey is not None and changed("speedmode", skey):
+                    print("%s speed mode %s (%s)"
+                          % (ts, skey,
+                             {1: "quiet", 2: "standard", 3: "sport",
+                              4: "ludicrous"}.get(skey, "?")))
+
                 pr = d.get("project") or {}
                 key = (d.get("state"), pr.get("state"), pr.get("curr_layer"))
                 if changed("job", key):
@@ -308,10 +356,23 @@ def cmd_raw():
     that arrives. Note that many types answer code 200 while ignoring the
     request, so check the effect, not the reply.
     """
-    typ = sys.argv[2]
-    action = sys.argv[3] if len(sys.argv) > 3 else "query"
+    argv = sys.argv[2:]
+    data = None
+    if "--data" in argv:
+        i = argv.index("--data")
+        if i + 1 >= len(argv):
+            sys.exit("--data needs a JSON argument")
+        try:
+            data = json.loads(argv[i + 1])
+        except ValueError as e:
+            sys.exit("--data is not valid JSON: %s" % e)
+        del argv[i:i + 2]
+    if not argv:
+        sys.exit("usage: kobra raw <type> [action] [--data JSON]")
+    typ = argv[0]
+    action = argv[1] if len(argv) > 1 else "query"
     s = connect()
-    send(s, typ, action)
+    send(s, typ, action, data)
     t0 = time.time()
     while time.time() - t0 < 8:
         r = read(s, 5)
@@ -424,22 +485,77 @@ def cmd_stream():
     print(STREAM_URL)
 
 
+# A cold-started camera needs far longer than the 2 s with_camera() waits.
+# Measured 2026-09-06 against a running print: with the camera already on,
+# ffmpeg returns a frame in about a second; started from cold it took 13 s -
+# and ffmpeg spends that time BLOCKED on the socket, waiting for the first
+# data, not failing. So the fix is one long window, not many short ones. An
+# earlier cut capped each attempt at 12 s and retried four times: every
+# attempt was killed one second short of success and the whole 70 s was
+# wasted.
+#
+# A budget rather than a fixed attempt count, because the two failure modes
+# want opposite treatment: ffmpeg exiting immediately (nothing listening yet)
+# should be retried, while ffmpeg still waiting when the budget runs out means
+# the stream is not coming and another attempt would only stall the caller.
+SNAP_BUDGET = 45           # seconds for the whole grab, retries included
+SNAP_RETRY_GAP = 2
+
+
 def cmd_snapshot():
     """kobra snapshot [file.jpg] - grab one frame from the live stream.
 
-    Leaves the camera in whatever state it was in beforehand.
+    Leaves the camera in whatever state it was in beforehand, and retries a
+    few times before giving up.
+
+    Nothing here touches the print. The camera is switched over the `video`
+    MQTT type, the frame is pulled from the HTTP stream, and neither affects
+    motion, temperature or the job - so the retries cannot pause or slow a
+    running print. The whole call is bounded (4 x 12 s of ffmpeg plus 12 s of
+    pauses, 60 s worst case) so a caller on a schedule - the watchdog taking
+    its layer-1 shots - is not held up either.
+
+    The stream serves several readers at once, so a snapshot does not disturb
+    anyone already watching in the slicer or in VLC.
     """
     out = (sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("-")
            else time.strftime("kobra-%Y%m%d-%H%M%S.jpg"))
 
-    def grab():
-        rc = subprocess.call(
+    def attempt(budget):
+        """(ok, timed_out) for one ffmpeg run inside `budget` seconds."""
+        p = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-y", "-i", STREAM_URL,
              "-frames:v", "1", "-q:v", "2", out],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if rc != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
-            sys.exit("ffmpeg could not capture a frame")
-        print("%s (%d bytes)" % (out, os.path.getsize(out)))
+        try:
+            p.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return False, True
+        ok = (p.returncode == 0 and os.path.exists(out)
+              and os.path.getsize(out) > 0)
+        return ok, False
+
+    def grab():
+        deadline = time.time() + SNAP_BUDGET
+        tries = 0
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            tries += 1
+            ok, timed_out = attempt(left)
+            if ok:
+                print("%s (%d bytes)%s"
+                      % (out, os.path.getsize(out),
+                         "" if tries == 1 else "  [Versuch %d]" % tries))
+                return
+            if timed_out:
+                break
+            time.sleep(SNAP_RETRY_GAP)
+        sys.exit("ffmpeg could not capture a frame within %d s (%d attempts)"
+                 % (SNAP_BUDGET, tries))
 
     with_camera(grab)
 
@@ -479,6 +595,84 @@ def cmd_speed():
             print("speed -> %s (%s)" % (mode, r[1].get("state")))
             return
     sys.exit("no confirmation received")
+
+
+FANS = {"part": "fan_speed_pct",
+        "aux": "aux_fan_speed_pct",
+        "box": "box_fan_level"}
+
+
+def cmd_fan():
+    """kobra fan [part|aux|box] [0-100] - show or set a fan.
+
+    Which fan is which matters more than the field names suggest. Confirmed
+    with the operator at the machine, 2026-09-05:
+
+      part   sits on the hotend and travels with it - it cools the bead being
+             laid down, not the part as a whole
+      aux    sits at the side and blows across the bed - this is the one that
+             cools a finished part and the plate
+      box    enclosure extraction, out through the filter
+
+    All three are percentages 0-100, box included: its field is called
+    box_fan_level rather than _pct, but setting it to 37 reads back as 37 with
+    no quantisation (measured 2026-09-06). Only the name suggests steps.
+
+    So for cooling down after a print, `aux` is the one to reach for. `part`
+    sounds like the obvious choice and is not.
+
+    Reading uses the `fan` type. **Writing does not**: `fan` ignores every
+    write action tried against it - set, update, control, setInfo, auto, each
+    checked by its effect rather than by the reply code, which is 200 either
+    way. Writes go through `print`/`update`, the same channel as the print
+    speed, with the usual {"taskid", "settings"} envelope.
+
+    Do not change fans during a print unless that is the intent: the gcode
+    sets them per layer, and the next layer change overwrites whatever was
+    set here.
+    """
+    if len(sys.argv) < 3:
+        s = connect()
+        send(s, "fan")
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            r = read(s, 6)
+            if r and r[0] == "fan/report" and r[1]:
+                d = r[1].get("data") or {}
+                for name, key in FANS.items():
+                    v = d.get(key, "?")
+                    print("  %-5s %-20s %s" % (name, key,
+                                               v if v == "?" else "%s%%" % v))
+                return
+        sys.exit("no reply")
+
+    name = sys.argv[2].lower()
+    if name not in FANS:
+        sys.exit("usage: kobra fan [part|aux|box] [0-100]")
+    if len(sys.argv) < 4:
+        sys.exit("usage: kobra fan %s <0-100>" % name)
+    try:
+        val = int(sys.argv[3])
+    except ValueError:
+        sys.exit("fan value must be a whole number 0-100")
+    if not 0 <= val <= 100:
+        sys.exit("fan value must be between 0 and 100")
+
+    s = connect()
+    send(s, "print", "update",
+         data={"taskid": "-1", "settings": {FANS[name]: val}})
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 6)
+        if r and r[0] == "fan/report" and r[1]:
+            got = (r[1].get("data") or {}).get(FANS[name])
+            # The printer echoes the new value in a fan/auto report. Check it:
+            # print/update answers 200 for settings it silently drops.
+            if got == val:
+                print("%s fan -> %s" % (name, got))
+                return
+            sys.exit("printer reports %s = %s, not %s" % (FANS[name], got, val))
+    sys.exit("no confirmation received - check with: kobra fan")
 
 
 def _print_ctrl(action):
@@ -960,6 +1154,7 @@ def cmd_help():
         ("camera",          ["camera", "snapshot", "stream"]),
         ("head and nozzle", ["home", "move", "service", "cooldown", "release"]),
         ("filament",        ["setslot"]),
+        ("fans",            ["fan"]),
         ("low level",       ["raw", "help"]),
     ]
     for titel, namen in gruppen:
@@ -988,7 +1183,7 @@ cmds = {"status": cmd_status, "watch": cmd_watch,
         "pause": cmd_pause, "resume": cmd_resume,
         "stop": cmd_stop, "cancel": cmd_stop,
         "why": cmd_why, "log": cmd_log, "last-error": cmd_lasterror,
-        "setslot": cmd_setslot,
+        "setslot": cmd_setslot, "fan": cmd_fan,
         "move": cmd_move, "home": cmd_home,
         "service": cmd_service, "cooldown": cmd_cooldown,
         "release": cmd_release,

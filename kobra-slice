@@ -21,7 +21,7 @@ import tempfile
 
 SYS = os.path.expanduser("~/.config/AnycubicSlicerNext/system/Anycubic")
 USERS = os.path.expanduser("~/.config/AnycubicSlicerNext/user")
-MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.15"
+MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.10"
 
 PLATE = 250.0
 # The bed's residual high spot after the Kapton shim, located 2026-09-05: a
@@ -134,7 +134,7 @@ def profile_int(v):
         return None
 
 
-def set_nozzle_temp(d, temp):
+def set_nozzle_temp(d, temp, first_layer_only=False):
     """Override the filament profile's nozzle temperature.
 
     Steady state AND first layer, or layer 1 would quietly keep the profile
@@ -156,7 +156,9 @@ def set_nozzle_temp(d, temp):
     deleted with it.
     """
     t = str(temp)
-    for base in ("nozzle_temperature", "nozzle_temperature_initial_layer"):
+    bases = (("nozzle_temperature_initial_layer",) if first_layer_only
+             else ("nozzle_temperature", "nozzle_temperature_initial_layer"))
+    for base in bases:
         for k in (base, base + "_HS", base + "_BRASS"):
             if k == base or k in d:
                 d[k] = [t]
@@ -166,6 +168,51 @@ def set_nozzle_temp(d, temp):
             cur = profile_int(d[k]) if k in d else None
             if cur is not None and too_narrow(cur):
                 d[k] = [t]
+
+
+PLATE_TEMP_KEY = {
+    "Textured PEI Plate": "textured_plate_temp",
+    "Textured Cool Plate": "textured_cool_plate_temp",
+    "Cool Plate": "cool_plate_temp",
+    "Engineering Plate": "eng_plate_temp",
+    "High Temp Plate": "hot_plate_temp",
+    "Smooth PEI Plate": "hot_plate_temp",
+    "Supertack Plate": "supertack_plate_temp",
+}
+
+
+def set_bed_temp(d, plate, temp):
+    """Override the bed temperature for the plate that is actually selected.
+
+    Which key drives `G9111 bedTemp=` depends on curr_bed_type: the textured
+    PEI plate on this machine reads textured_plate_temp, NOT hot_plate_temp -
+    even though hot_plate_temp is the key the gcode header summary reports.
+    Writing only the reported one changes what the summary claims while the
+    bed still heats to the profile value, which is the worst of both worlds,
+    so both are written. Steady state and first layer alike: they are separate
+    keys and setting one leaves layer 1 on the profile value, the same trap
+    set_nozzle_temp documents.
+
+    The result is verified against the G9111 line of the finished gcode rather
+    than trusted, like --temp.
+    """
+    t = str(temp)
+    for base in sorted({PLATE_TEMP_KEY.get(plate, "textured_plate_temp"),
+                        "hot_plate_temp"}):
+        for k in (base, base + "_initial_layer"):
+            d[k] = [t]
+
+
+def bed_temp_from_gcode(path):
+    """The bed temperature the printer will actually run, from G9111."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("G9111"):
+                m = re.search(r"bedTemp=(\d+)", line)
+                return int(m.group(1)) if m else None
+            if line.startswith(";") and "EXECUTABLE_BLOCK_END" in line:
+                break
+    return None
 
 
 PURGE_Z_RE = re.compile(r"^(G1 Z)(\.?\d*\.?\d+)( F\d+)?", re.M)
@@ -239,6 +286,12 @@ def build_process(args, workdir):
 
     if args.layer:
         d["layer_height"] = str(args.layer)
+    if args.first_layer_height:
+        # A thicker first layer tolerates an uneven bed: more material per
+        # bead without bringing the nozzle closer to the plate. On this
+        # machine that is the lever against the ~0.18 mm of residual height
+        # difference, which no single z_offset can serve everywhere at once.
+        d["initial_layer_print_height"] = str(args.first_layer_height)
     if args.first_layer_width:
         # Menge der ersten Lage getrennt von der Duesenhoehe steuern.
         # initial_layer_line_width x initial_layer_print_height ergibt den
@@ -300,6 +353,16 @@ def build_process(args, workdir):
                     capped.append(k)
             except (TypeError, ValueError):
                 pass
+
+    if args.start_speed:
+        # Deliberately after the --max-speed cap, so the order is unambiguous:
+        # a slow start layer must not depend on whether it happens to fall
+        # under the cap. These keys are set for consistency of the gcode
+        # header, but they are NOT what makes the layer slow: the slicer was
+        # measured ignoring them (45 mm/s emitted against a requested 30), so
+        # slow_start() caps the finished gcode and that is what decides.
+        for k in ("initial_layer_speed", "initial_layer_infill_speed"):
+            d[k] = str(args.start_speed)
 
     out = os.path.join(workdir, "process.json")
     json.dump(d, open(out, "w"), indent=1)
@@ -450,6 +513,184 @@ def gcode_footprint(path):
             "bump_pct": round(100.0 * bump_len / l1_len, 1) if l1_len else 0.0}
 
 
+def slow_start(path, layers, speed=None, temp=None, base_temp=None):
+    """Extend the first-layer treatment to the first `layers` layers.
+
+    The slicer can only express "initial layer" - one layer. Welding layer 2
+    onto a first layer that only just adhered is exactly when the extra heat
+    and the extra dwell time are worth paying for, so the rest is done here,
+    on the finished gcode, in the same spirit as add_cooldown().
+
+    Speed: F is capped from layer 1 - NOT from layer 2.
+    initial_layer_speed and initial_layer_infill_speed were both set to 30 in
+    a real slice on 2026-09-06 and the slicer still emitted F2700 (45 mm/s)
+    for the outer wall, bottom surface and gap infill of layer 1, so the
+    profile keys cannot be relied on and the gcode is the only place the speed
+    is actually settled.
+
+    TWO kinds of line carry the feedrate and BOTH must be capped:
+
+      * moves that extrude (`G1 X.. Y.. E.. F..`), and
+      * bare feedrate settings (`G1 F3600` on a line of its own).
+
+    Capping only the first kind silently does nothing to most of a layer.
+    Measured on this same file before the fix: layer 2 held 23 extruding lines
+    carrying F, all duly capped to F1800, and 67 bare `G1 F3600` lines that
+    were skipped - so 99 % of the layer's 129 m of extrusion inherited
+    60 mm/s and the slowdown existed only in the lines nobody was walking.
+    Layer 1 escaped by luck, its bare lines already being F1800.
+
+    Travel moves are deliberately left alone: they carry their own explicit F,
+    which overrides any bare setting, so slowing the part does not slow the
+    hops between islands.
+
+    Temperature: M104 at the start, restored at the start of layer
+    `layers` + 1. Layer 1 already comes out of the profile via G9111; setting
+    it again here is redundant but explicit, and costs nothing.
+
+    Returns (layers_touched, feedrates_capped).
+    """
+    if not layers or (speed is None and temp is None):
+        return 0, 0
+    limit = int(round(speed * 60)) if speed else None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().split("\n")
+
+    bare_f = re.compile(r"^G1 F\d+(?:\.\d+)?\s*(?:;.*)?$")
+
+    def cap(line):
+        m = re.search(r"\bF(\d+(?:\.\d+)?)", line)
+        if not m or float(m.group(1)) <= limit:
+            return line, False
+        return line[:m.start()] + "F%d" % limit + line[m.end():], True
+
+    out, layer, capped, touched, restored = [], 0, 0, 0, temp is None
+    for line in lines:
+        if line.startswith(";LAYER_CHANGE"):
+            layer += 1
+            out.append(line)
+            if layer == 1 and temp is not None:
+                out.append("M104 S%d ; kobra-slice: start-layer nozzle temp" % temp)
+            elif layer == layers + 1 and not restored:
+                out.append("M104 S%d ; kobra-slice: back to profile temp"
+                           % base_temp)
+                restored = True
+            if 1 <= layer <= layers:
+                touched += 1
+            continue
+        if (limit and 1 <= layer <= layers and line.startswith("G1 ")
+                and (re.search(r"\bE-?\d", line) or bare_f.match(line))):
+            line, hit = cap(line)
+            capped += hit
+        out.append(line)
+
+    if speed:
+        # A marker kobra-print can find without parsing the whole file. The
+        # throttle is invisible otherwise, and the printer's speed MODE is a
+        # multiplier on top of these feedrates - so a job sliced for 30 mm/s
+        # and started in "sport" silently runs faster than intended, which is
+        # exactly the failure this stamp lets the start path catch.
+        out.insert(0, "; kobra-slice: start-speed %g mm/s for layers 1-%d "
+                      "- requires print_speed_mode standard" % (speed, layers))
+
+    if temp is not None and not restored:
+        # Fewer layers than requested - the part is shorter than the ramp.
+        # Leaving the boost standing would run the whole print hot.
+        last = max(i for i, l in enumerate(out)
+                   if l.strip() and not l.lstrip().startswith(";"))
+        out.insert(last + 1, "M104 S%d ; kobra-slice: back to profile temp"
+                   % base_temp)
+    with open(path, "w") as fh:
+        fh.write("\n".join(out))
+    return touched, capped
+
+
+def start_layer_speed(path, layers):
+    """The speed the nozzle ACTUALLY runs in the first `layers` layers.
+
+    Walks the finished gcode with sticky-F semantics - the same way the
+    firmware reads it - and returns (max mm/s, distance-weighted mean mm/s)
+    over extruding moves. Counting the F values that appear on extruding lines
+    is NOT the same thing and is exactly the mistake that let a whole layer run
+    at full speed while every line anyone looked at said 30 mm/s: most moves
+    carry no F at all and inherit it from a bare `G1 F` line somewhere above.
+
+    Returns (None, None) if the file has no extruding move in those layers.
+    """
+    x = y = f = None
+    layer = 0
+    total = weighted = 0.0
+    fastest = 0.0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(";LAYER_CHANGE"):
+                layer += 1
+                if layer > layers:
+                    break
+                continue
+            if line[:2] not in ("G1", "G0"):
+                continue
+            d = dict((m[0], float(m[1]))
+                     for m in re.findall(r"([XYEF])(-?[\d.]+)", line))
+            if "F" in d:
+                f = d["F"]
+            nx, ny = d.get("X", x), d.get("Y", y)
+            if (1 <= layer and None not in (x, y, nx, ny)
+                    and d.get("E", 0) > 0 and f):
+                dist = math.hypot(nx - x, ny - y)
+                if dist:
+                    total += dist
+                    weighted += dist * f / 60.0
+                    fastest = max(fastest, f / 60.0)
+            if nx is not None:
+                x = nx
+            if ny is not None:
+                y = ny
+    if not total:
+        return None, None
+    return round(fastest, 1), round(weighted / total, 1)
+
+
+def add_cooldown(path, seconds):
+    """Run the side fan after the print, and bound both fans in time.
+
+    Two problems, one tail. The slicer appends `M106 P3 S204` *after*
+    machine_end_gcode, overriding that block's own `M106 P3 S0` - and nothing
+    ever switches it off again, so the enclosure fan keeps running until the
+    next job, which can be days. And the fan that would actually cool a
+    finished part is not running at all.
+
+    Which fan: `P2`, the one at the side blowing across the bed. `P1` sits on
+    the hotend and travels with it, so it does nothing for a part that is
+    already finished - the name "part cooling fan" is misleading here.
+    Confirmed with the operator at the machine, 2026-09-05.
+
+    Why a fixed dwell and not a temperature target: Klipper's TEMPERATURE_WAIT
+    has no timeout, so a bed that never reaches the target would hang the job
+    for ever, and plain gcode cannot express "40 C or five minutes, whichever
+    comes first" - the `{if}` in a profile is evaluated by the slicer, not by
+    the printer. The job stays busy for the dwell; cancelling it is harmless
+    because the part is finished.
+
+    Inserted after the last executable line, not at the end of the file: the
+    trailing `; key = value` block sits behind `; EXECUTABLE_BLOCK_END`, and
+    whether the firmware still runs commands past that marker is untested.
+    """
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().split("\n")
+    last = max(i for i, l in enumerate(lines)
+               if l.strip() and not l.lstrip().startswith(";"))
+    lines[last + 1:last + 1] = [
+        "; ---- kobra-slice: bounded cooldown ----",
+        "M106 P2 S255 ; side fan: cool the finished part and the bed",
+        "G4 P%d ; %d s" % (seconds * 1000, seconds),
+        "M106 P2 S0",
+        "M106 P3 S0 ; the slicer leaves the enclosure fan running otherwise",
+    ]
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines))
+
+
 def gcode_info(path):
     """Pull the summary the slicer writes into the gcode header."""
     want = {
@@ -503,11 +744,14 @@ def main():
                          "temp is 0 - i.e. an UNHEATED bed")
     ap.add_argument("--machine", default=MACHINE_DEFAULT,
                     help="machine profile substring (carries z_offset)")
-    ap.add_argument("--z-offset", type=float, default=0.15,
-                    help="nozzle height for layer 1 in mm (default 0.15, "
-                         "calibrated 2026-08-17: 0 smears and clogs the "
-                         "purge, 0.35 will not adhere). Also shifts the "
-                         "hardcoded purge line.")
+    ap.add_argument("--z-offset", type=float, default=0.10,
+                    help="nozzle height for layer 1 in mm (default 0.10). "
+                         "0.15 let a 205 mm ring come off the plate mid-print "
+                         "on 2026-09-05; 0.10 is what the two prints that "
+                         "did work were sliced with - the pressfit rings and "
+                         "the WallboxDeckel. 0 smears and clogs the purge, "
+                         "0.35 will not adhere. Also shifts the hardcoded "
+                         "purge line.")
     ap.add_argument("--walls", type=int, default=None, metavar="N",
                     help="perimeter loops per side (profile default 2). A thin "
                          "wall the loops do not fill keeps a sliver of sparse "
@@ -540,6 +784,15 @@ def main():
                          "the bump. Implies --no-orient: the slicer's orient "
                          "step repositions the object and throws the placement "
                          "away, so orient the model before placing it")
+    ap.add_argument("--cooldown-fan", type=int, default=300, metavar="S",
+                    help="after the print, run the side fan (P2, the one "
+                         "blowing across the bed) for S seconds to cool the "
+                         "part and the plate, then switch it and the "
+                         "enclosure fan off. 0 leaves both as the slicer set "
+                         "them - which means the enclosure fan runs until the "
+                         "next job, possibly for days. The job stays busy for "
+                         "the dwell; cancelling it is harmless, the part is "
+                         "finished")
     ap.add_argument("--no-arrange", action="store_true",
                     help="do not auto-pack objects onto the bed - keep the "
                          "placement baked into the STL. Needed whenever the "
@@ -565,6 +818,34 @@ def main():
                          "dimple/pip ceilings (a ~14 deg overhang at the "
                          "stock speed) at a small time cost; pass this to "
                          "get the speed back for drafts")
+    ap.add_argument("--first-layer-height", type=float, default=None,
+                    metavar="MM",
+                    help="height of the FIRST layer only (profile default "
+                         "0.2). A thicker first layer lays down more material "
+                         "without moving the nozzle closer, which is what "
+                         "tolerates an uneven bed; try 0.3 when the first "
+                         "layer tears open away from the plate's high spot. "
+                         "The purge line follows it")
+    ap.add_argument("--bed-temp", type=float, default=None, metavar="C",
+                    help="bed temperature in C, overriding the filament "
+                         "profile (PETG default 75). Written to the key the "
+                         "SELECTED plate actually reads, and verified against "
+                         "the G9111 line of the finished gcode. Raise it "
+                         "(80-85) for a large flat first layer that lifts")
+    ap.add_argument("--start-layers", type=int, default=1, metavar="N",
+                    help="how many layers --start-speed and --start-temp "
+                         "apply to (default 1, i.e. the slicer's own initial "
+                         "layer). 2 also welds layer 2 onto a marginal layer "
+                         "1, which the slicer cannot express on its own")
+    ap.add_argument("--start-speed", type=float, default=None, metavar="MM/S",
+                    help="print speed for the start layers (profile default "
+                         "60). Halving it gives a marginal first layer time "
+                         "to bond; travel speed is left alone")
+    ap.add_argument("--start-temp", type=float, default=None, metavar="C",
+                    help="nozzle temperature for the start layers only, "
+                         "unlike --temp which sets the whole print. Hotter "
+                         "PETG wets the plate better; 270 is a usual value "
+                         "over a 265 profile")
     ap.add_argument("--timelapse", type=int, default=None,
                     help="timelapse_type: 0 off, 1 smooth, 2 traditional")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -573,6 +854,16 @@ def main():
         ap.error("--walls must be >= 0")
     if args.temp is not None and not 150 <= args.temp <= 300:
         ap.error("--temp must be between 150 and 300")
+    if args.start_speed is not None and not 1 <= args.start_speed <= 300:
+        ap.error("--start-speed must be between 1 and 300")
+    if args.start_temp is not None and not 150 <= args.start_temp <= 300:
+        ap.error("--start-temp must be between 150 and 300")
+    if args.bed_temp is not None and not 0 <= args.bed_temp <= 110:
+        ap.error("--bed-temp must be between 0 and 110")
+    if args.start_layers < 1:
+        ap.error("--start-layers must be >= 1")
+    if args.first_layer_height is not None and not 0.05 <= args.first_layer_height <= 0.6:
+        ap.error("--first-layer-height must be between 0.05 and 0.6")
     center = None
     if args.center is not None:
         try:
@@ -608,7 +899,11 @@ def main():
             dz = float(machine_d.get("z_offset") or 0)
         except (TypeError, ValueError):
             dz = 0.0
-        purge_moves = shift_purge_z(machine_d, dz, args.layer)
+        # The purge is drawn at the MODEL's first layer height, which is
+        # --first-layer-height when that is set, not --layer. A purge
+        # squashed below the layer it precedes is what jams the nozzle.
+        purge_moves = shift_purge_z(machine_d, dz,
+                                    args.first_layer_height or args.layer)
         machine = write_profile(machine_d, workdir, "machine")
 
         base_proc, proc, capped = build_process(args, workdir)
@@ -616,6 +911,12 @@ def main():
         fil_d = resolve_profile(fil_src, "filament")
         if args.temp is not None:
             set_nozzle_temp(fil_d, args.temp)
+        if args.start_temp is not None:
+            # After --temp on purpose: --temp is the whole print, --start-temp
+            # refines its first layers, so the more specific one wins.
+            set_nozzle_temp(fil_d, args.start_temp, first_layer_only=True)
+        if args.bed_temp is not None:
+            set_bed_temp(fil_d, args.plate, args.bed_temp)
         filament = write_profile(fil_d, workdir, "filament")
 
         # Bake the requested position into a copy of the mesh. It lives in
@@ -661,6 +962,28 @@ def main():
             die("slicing failed:\n  " + "\n  ".join(tail))
 
         shutil.move(produced, out)
+        start_layers = start_capped = 0
+        if args.start_speed is not None or args.start_temp is not None:
+            # base_temp is read back out of the gcode rather than taken from
+            # args, because the steady-state temperature may come from the
+            # profile, from --temp, or from neither.
+            base = profile_int(gcode_info(out).get("nozzle_temp"))
+            if base is None and args.start_temp is not None:
+                # Without a temperature to go back to, the boost would run the
+                # whole print. Refuse rather than print hot for hours.
+                raise SystemExit("kobra-slice: cannot read the steady-state "
+                                 "nozzle temperature back out of the gcode; "
+                                 "--start-temp would never be undone")
+            start_layers, start_capped = slow_start(
+                out, args.start_layers,
+                speed=args.start_speed,
+                temp=None if args.start_temp is None else int(args.start_temp),
+                base_temp=base)
+        start_fastest = start_mean = None
+        if args.start_speed is not None:
+            start_fastest, start_mean = start_layer_speed(out, args.start_layers)
+        if args.cooldown_fan > 0:
+            add_cooldown(out, args.cooldown_fan)
         info = gcode_info(out)
         info["gcode"] = out
         info["size_mb"] = round(os.path.getsize(out) / 1e6, 2)
@@ -673,7 +996,28 @@ def main():
         info["ironing"] = bool(args.ironing)
         info["slow_overhangs"] = not args.fast_overhangs
         info["purge_z_shifted"] = purge_moves
+        info["cooldown_fan"] = args.cooldown_fan
         info["first_layer_width"] = args.first_layer_width
+        info["first_layer_height"] = args.first_layer_height
+        info["start_layers"] = args.start_layers
+        info["start_speed"] = args.start_speed
+        info["start_temp"] = args.start_temp
+        info["start_layers_touched"] = start_layers
+        info["start_feedrates_capped"] = start_capped
+        # Read back with sticky-F semantics, not by counting the F values that
+        # happen to sit on extruding lines - see start_layer_speed().
+        info["start_speed_max"] = start_fastest
+        info["start_speed_mean"] = start_mean
+        info["start_speed_applied"] = (
+            None if args.start_speed is None or start_fastest is None
+            else start_fastest <= args.start_speed + 0.5)
+        info["bed_temp_req"] = args.bed_temp
+        # Same reasoning as temp_applied: G9111 is what the printer obeys, so
+        # the check is against the gcode and not against the request.
+        info["bed_temp_gcode"] = bed_temp_from_gcode(out)
+        info["bed_temp_applied"] = (
+            None if args.bed_temp is None
+            else info["bed_temp_gcode"] == int(args.bed_temp))
         info["walls"] = args.walls
         info["temp"] = args.temp
         # nozzle_temp is read back out of the finished gcode, so comparing it
@@ -721,6 +1065,13 @@ def main():
                   "steht %s - der Slicer hat die Vorgabe nicht uebernommen"
                   % (args.temp, info.get("nozzle_temp", "?")), file=sys.stderr)
 
+        if info.get("start_speed_applied") is False:
+            print("kobra-slice: WARNUNG: --start-speed %g angefordert, die "
+                  "ersten %d Lagen laufen aber mit bis zu %s mm/s - die "
+                  "Drosselung greift nicht"
+                  % (args.start_speed, args.start_layers,
+                     info["start_speed_max"]), file=sys.stderr)
+
         if args.json:
             print(json.dumps(info, indent=2))
         else:
@@ -757,8 +1108,31 @@ def main():
             print("  filament profile: %s" % info["filament_profile"])
             print("  machine profile:  %s  (z_offset %s)"
                   % (info["machine_profile"], info["z_offset"]))
-            print("  bed:              %s at %s C"
-                  % (info["bed_type"], info.get("bed_temp", "?")))
+            print("  bed:              %s at %s C%s"
+                  % (info["bed_type"], info["bed_temp_gcode"],
+                     "" if info["bed_temp_req"] is None
+                     else "  (set by --bed-temp)" if info["bed_temp_applied"]
+                     else "  <- --bed-temp %g NICHT uebernommen"
+                          % info["bed_temp_req"]))
+            if info["first_layer_height"]:
+                print("  first layer:      height %s mm (default 0.2)"
+                      % info["first_layer_height"])
+            if info["start_layers_touched"] or info["start_speed"]:
+                bits = []
+                if info["start_speed"]:
+                    bits.append("%g mm/s" % info["start_speed"])
+                if info["start_temp"]:
+                    bits.append("%g C" % info["start_temp"])
+                print("  start layers:     %d x %s (%d feedrates capped)"
+                      % (info["start_layers"], ", ".join(bits) or "-",
+                         info["start_feedrates_capped"]))
+                if info["start_speed_max"] is not None:
+                    print("  start layers:     gemessen max %s mm/s, "
+                          "im Mittel %s mm/s%s"
+                          % (info["start_speed_max"], info["start_speed_mean"],
+                             "" if info["start_speed_applied"]
+                             else "  <- --start-speed %g NICHT uebernommen"
+                                  % args.start_speed))
             if info["ironing"]:
                 print("  ironing:          top surfaces")
             if info["slow_overhangs"]:
@@ -766,6 +1140,9 @@ def main():
             if info.get("first_layer_width"):
                 print("  first layer:      line width %s mm (default 0.5)"
                       % info["first_layer_width"])
+            if info["cooldown_fan"]:
+                print("  cooldown:         side fan %d s after the print, "
+                      "then both fans off" % info["cooldown_fan"])
             if info["purge_z_shifted"]:
                 print("  purge line:       %d Z moves raised by %s mm"
                       % (info["purge_z_shifted"], info["z_offset"]))
