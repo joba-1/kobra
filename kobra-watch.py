@@ -24,11 +24,15 @@ alerted, 2 if the watchdog itself crashed (which it mails, because an unnoticed
 watchdog death is exactly the failure this tool exists to prevent).
 
   kobra-watch.py --label "Spulen-Gleitring" --init-max 20 --l1-max 15 \\
-                 --stall-max 12 --l1-shots 4
+                 --stall-max 12 --shots 4
 """
 import argparse, datetime, json, os, re, subprocess, sys, time
 
-ap = argparse.ArgumentParser()
+# Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
+# hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
+EPILOG = "ausfuehrlich: wiki:SkillKobra"
+
+ap = argparse.ArgumentParser(epilog=EPILOG)
 ap.add_argument("--label", required=True,
                 help="name used in mail subjects and the log file name")
 ap.add_argument("--init-max", type=float, default=25,
@@ -38,9 +42,16 @@ ap.add_argument("--l1-max", type=float, default=50,
 ap.add_argument("--stall-max", type=float, default=45,
                 help="minutes the layer counter may stand still")
 ap.add_argument("--poll", type=float, default=30, help="seconds between polls")
+ap.add_argument("--shots", type=int, default=0, metavar="N",
+                help="mail N chamber snapshots at four moments: the first "
+                     "layer, every alert, every --shot-every minutes as a "
+                     "sign of life, and the finished plate. Delegates to "
+                     "kobra-mail-shots, which only reads. 0 = off")
+ap.add_argument("--shot-every", type=float, default=30, metavar="MIN",
+                help="interval for the periodic sign-of-life mail (default "
+                     "%(default)s, needs --shots)")
 ap.add_argument("--l1-shots", type=int, default=0, metavar="N",
-                help="take N chamber snapshots during layer 1 and mail them "
-                     "once layer 2 starts (0 = off)")
+                help=argparse.SUPPRESS)
 ap.add_argument("--job", default="", help="gcode name, logged only")
 ap.add_argument("--no-done-mail", action="store_true",
                 help="stay silent when the print finishes cleanly. The "
@@ -53,6 +64,9 @@ ap.add_argument("--gcode", default="", metavar="PATH",
                      "preferred: on a part whose layers range from 0.6 to 78 "
                      "minutes, no single number can be both quiet and useful")
 a = ap.parse_args()
+
+if a.l1_shots and not a.shots:      # alter Name der Option, siehe --shots
+    a.shots = a.l1_shots
 
 INIT_MAX, L1_MAX, STALL_MAX = a.init_max * 60, a.l1_max * 60, a.stall_max * 60
 
@@ -221,11 +235,31 @@ def send_mail(subject, body, attach=()):
         return False
 
 
+def mail_shots(*extra):
+    """Eine Aufnahmeserie anstossen, ohne auf sie zu warten.
+
+    Ausgelagert nach kobra-mail-shots, damit dieselbe Serie auch von Hand und
+    aus anderen Skripten kommt. Abgekoppelt gestartet: die Serie laeuft
+    Minuten, und solange darf die Fehlererkennung hier nicht stillstehen.
+    """
+    if not a.shots:
+        return
+    cmd = [os.path.expanduser("~/bin/kobra-mail-shots"),
+           "--shots", str(a.shots), "--label", a.label] + [str(x) for x in extra]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        log("mail-shots angestossen (%s)" % " ".join(str(x) for x in extra[:2]))
+    except OSError as e:
+        log("mail-shots fehlgeschlagen: %s" % e)
+
+
 def alert(subject, body):
     shot = snapshot("alert")
     body += "\n\n-- letzte Statusausgabe --\n" + status()
     body += "\n-- letzter Fehler laut kobra last-error --\n" + run(["kobra", "last-error"], 60)
     send_mail(subject, body, [shot])
+    mail_shots("--note", "Aufnahmen nach der Meldung: " + subject)
 
 
 def _crash(exc_type, exc, tb):
@@ -376,7 +410,7 @@ seen_faults = set()
 fault_queue = []
 last_fault_mail = 0.0
 fired = set()
-l1_shots, l1_tries, l1_mailed = [], 0, False
+letzte_periodische = time.time()
 
 
 def mail_faults():
@@ -416,7 +450,7 @@ def once(key):
 log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%s shots=%d"
     % (a.label, a.job or "?", a.init_max, a.l1_max,
        ("per-layer from gcode" if LAYER_S else "%.0fm" % a.stall_max),
-       a.l1_shots))
+       a.shots))
 if LAYER_S:
     log("  %d Schichten aus dem gcode: langsamste %.0f min, Median %.1f min, "
         "Summe %.1f h - Budget je Schicht = %.1fx + %.0f min"
@@ -446,17 +480,11 @@ while True:
         if printing_since is None:
             printing_since = now
             log("layer 1 started after %.1f min" % ((now - t0) / 60))
-
-    if l1_shots and last_layer >= 2 and not l1_mailed:
-        l1_mailed = True
-        send_mail("Kobra: %s - erste Schicht, %d Aufnahmen"
-                  % (a.label, len(l1_shots)),
-                  "Aufnahmen waehrend der ersten Schicht, zur Beurteilung der "
-                  "Bettanhaftung.\n\nEinzelne Bilder sind ueberbelichtet, weil der "
-                  "Druckkopf direkt vor der Linse steht - deshalb mehrere: eine "
-                  "Aufnahme trifft ihn normalerweise nicht. Das Teil in der Hand "
-                  "bleibt trotzdem der Massstab.\n\n" + status(),
-                  l1_shots)
+            mail_shots("--note", "Aufnahmen waehrend der ersten Schicht, zur "
+                                 "Beurteilung der Bettanhaftung. Einzelne "
+                                 "Bilder sind ueberbelichtet, weil der "
+                                 "Druckkopf vor der Linse steht - deshalb "
+                                 "mehrere.")
 
     # Only faults not reported yet. fault_events() returns
     # everything since startup on every call, so without the watermark the
@@ -543,6 +571,7 @@ while True:
                            % LOG if alerted else
                            "Der Druck ist ohne Zwischenfall durchgelaufen "
                            "(%.1f min).\n\n" % ((now - t0) / 60)) + status())
+            mail_shots("--note", "Aufnahmen der fertigen Platte.")
             sys.exit(1 if alerted else 0)
         alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
@@ -582,14 +611,12 @@ while True:
                  mode, SPEED_FACTOR.get(mode, 1.0),
                  budget / 60))
 
-    # Ganz am Ende: eine haengende Kamera darf die Fehlererkennung oben nicht
-    # verzoegern. Und gezaehlt werden Versuche, nicht Erfolge - sonst bleibt
-    # die Bedingung bei scheiternden Aufnahmen dauerhaft wahr und kostet jeden
-    # Poll bis zu einen snapshot-Timeout.
-    if a.l1_shots and last_layer == 1 and l1_tries < a.l1_shots:
-        l1_tries += 1
-        shot = snapshot("l1")
-        if shot:
-            l1_shots.append(shot)
+    # Lebenszeichen. Ganz am Ende der Schleife, damit eine haengende Kamera
+    # die Fehlererkennung oben nicht verzoegert - kobra-mail-shots laeuft
+    # abgekoppelt weiter, waehrend hier weiter gepollt wird.
+    if a.shots and now - letzte_periodische > a.shot_every * 60:
+        letzte_periodische = now
+        mail_shots("--note", "Lebenszeichen alle %.0f Minuten, Schicht %d/%d."
+                             % (a.shot_every, last_layer, last_total))
 
     time.sleep(a.poll)

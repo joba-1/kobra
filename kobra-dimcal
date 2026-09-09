@@ -38,6 +38,10 @@ slightly oval and the Z seam is a local bulge; add both rows, the analysis
 averages them.
 """
 import argparse
+
+# Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
+# hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
+EPILOG = "ausfuehrlich: wiki:SkillKobra"
 import csv
 import os
 import subprocess
@@ -194,7 +198,8 @@ def cmd_analyse(a):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Dimensional calibration: print rings, measure, get the rule.")
+        description="Dimensional calibration: print rings, measure, get the rule.",
+        epilog=EPILOG)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("print", help="render, slice and start the plate")

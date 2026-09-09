@@ -1,0 +1,110 @@
+#!/bin/bash
+# Mail chamber snapshots of the running print.
+#
+# Ad hoc from the shell, and called by other scripts when they want to show
+# what the printer is doing - kobra-watch.py uses it for the first layer, for
+# faults, for a periodic sign of life and for the finished plate.
+#
+# Reads only: it pulls status and frames off the video stream, so it never
+# pauses, slows or otherwise touches a print.
+#
+# See wiki:SkillKobra, section "Snapshots by mail".
+
+set -u
+PROG=${0##*/}
+
+usage() {
+    cat <<EOF
+$PROG - mail chamber snapshots of the running print
+
+  $PROG [--in MIN] [--at-layer N] [--shots N] [--gap SEC]
+        [--label TEXT] [--subject TEXT] [--note TEXT]
+
+  --in MIN        wait MIN minutes before shooting (default 0)
+  --at-layer N    wait until the layer counter reaches N, then shoot
+  --shots N       how many frames (default 4)
+  --gap SEC       seconds between frames (default 45)
+  --label TEXT    name of the job, used in log and subject (default Kobra)
+  --subject TEXT  full mail subject, overrides the generated one
+  --note TEXT     extra line at the top of the mail body
+
+Waiting is sliced, so a print that ends meanwhile is noticed at once and
+reported instead of mailing pictures of a finished plate as if it were
+still running. Exits 0 when there was nothing to report.
+EOF
+}
+
+DELAY=0; LAYER=; SHOTS=4; GAP=45; LABEL=Kobra; SUBJECT=; NOTE=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --in)       DELAY=$2;   shift 2 ;;
+        --at-layer) LAYER=$2;   shift 2 ;;
+        --shots)    SHOTS=$2;   shift 2 ;;
+        --gap)      GAP=$2;     shift 2 ;;
+        --label)    LABEL=$2;   shift 2 ;;
+        --subject)  SUBJECT=$2; shift 2 ;;
+        --note)     NOTE=$2;    shift 2 ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+LOG=~/.config/kobra/mail-shots.log
+S=~/Nextcloud/Documents/3d/snapshots
+say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$LOG"; }
+status() { kobra status 2>/dev/null; }
+free_p() { status | grep -q '^printer: free'; }
+cur_layer() { status | sed -n 's/.*layer \([0-9]\+\)\/.*/\1/p' | head -1; }
+
+say "queued: $SHOTS Aufnahmen ($LABEL)${LAYER:+ ab Schicht $LAYER}${DELAY:+, +$DELAY min}"
+
+was_running=0
+free_p || was_running=1
+
+# Auf die Schicht warten, falls verlangt
+if [ -n "$LAYER" ]; then
+    while :; do
+        if free_p; then say "Drucker frei vor Schicht $LAYER - nichts zu melden"; exit 0; fi
+        l=$(cur_layer)
+        [ -n "$l" ] && [ "$l" -ge "$LAYER" ] && break
+        sleep 20
+    done
+    say "Schicht $LAYER erreicht"
+fi
+
+# In Scheiben warten, damit ein Druckende sofort auffaellt
+if [ "$DELAY" -gt 0 ]; then
+    end=$(( $(date +%s) + DELAY * 60 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        if [ -n "$LAYER" ] && free_p; then
+            say "Drucker wurde waehrend der Wartezeit frei - keine Mail"; exit 0
+        fi
+        sleep 20
+    done
+fi
+
+mkdir -p "$S"
+att=(); ok=0
+for i in $(seq 1 "$SHOTS"); do
+    f=$S/kobra-$(date +%Y%m%d-%H%M%S)-$i.jpg
+    if kobra snapshot "$f" >/dev/null 2>&1 && [ -s "$f" ]; then
+        att+=(--attach "$f"); ok=$((ok+1)); say "ok $f"
+    else
+        say "Aufnahme $i fehlgeschlagen"
+    fi
+    [ "$i" -lt "$SHOTS" ] && sleep "$GAP"
+done
+
+st=$(status)
+hinweis=""
+if [ "$was_running" = 1 ] && printf '%s' "$st" | grep -q '^printer: free'; then
+    hinweis="Hinweis: der Drucker lief beim Einplanen noch und ist inzwischen frei - der Job ist also fertig oder abgebrochen."
+fi
+
+{ [ -n "$NOTE" ] && { echo "$NOTE"; echo; }
+  echo "$ok von $SHOTS Aufnahmen, je ${GAP}s auseinander."
+  [ -n "$hinweis" ] && { echo; echo "$hinweis"; }
+  echo; echo "$st"
+} | ~/bin/send-mail.py ${att[@]+"${att[@]}"} \
+      "${SUBJECT:-$LABEL: Schnappschuesse}" \
+  && say "MAILED ($ok Bilder)" || say "MAIL FAILED"

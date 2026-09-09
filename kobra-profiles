@@ -25,6 +25,10 @@ ist, dass die Uebernahme sichtbar und gewollt ist.
 kobra-slice liest KOBRA_PROFILE_DIR, sonst das Verzeichnis der GUI.
 """
 import argparse
+
+# Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
+# hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
+EPILOG = "ausfuehrlich: wiki:SkillKobra"
 import json
 import os
 import shutil
@@ -146,7 +150,7 @@ def copy(src_root, dst_root, name, label):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
+    ap = argparse.ArgumentParser(description=__doc__, epilog=EPILOG,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c, h in (("list", "Profile auflisten"),

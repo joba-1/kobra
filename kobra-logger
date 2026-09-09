@@ -21,6 +21,15 @@ a standalone script, not a package, and each tool here is self-contained.
 """
 import socket, ssl, struct, time, json, os, uuid, sys, select
 
+# Kein argparse: dieses Skript nimmt keine Optionen. --help gibt es trotzdem,
+# damit die Frage "was tut das?" bei jedem kobra-Werkzeug gleich beantwortet
+# wird. Siehe wiki:SkillKobra.
+if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+    print(__doc__.rstrip())
+    print("\nUsage: %s        (keine Optionen)" % os.path.basename(sys.argv[0]))
+    raise SystemExit(0)
+
+
 CFG = os.path.expanduser("~/.config/kobra")
 conn = json.load(open(CFG + "/conn.json"))
 HOST = conn["ip"]; PORT = 9883

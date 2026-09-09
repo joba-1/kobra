@@ -9,6 +9,10 @@ patching a copy of a profile JSON (the CLI has no per-setting flags).
 Prints the ETA and filament usage read back from the gcode header.
 """
 import argparse
+
+# Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
+# hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
+EPILOG = "ausfuehrlich: wiki:SkillKobra"
 import json
 import math
 import os
@@ -746,7 +750,7 @@ def gcode_info(path):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(epilog=EPILOG)
     ap.add_argument("stl")
     ap.add_argument("-o", "--output", help="output .gcode path")
     ap.add_argument("--layer", type=float, default=0.2, help="layer height mm")

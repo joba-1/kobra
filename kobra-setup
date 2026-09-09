@@ -16,6 +16,15 @@ import os
 import socket
 import sys
 
+# Kein argparse: dieses Skript nimmt keine Optionen. --help gibt es trotzdem,
+# damit die Frage "was tut das?" bei jedem kobra-Werkzeug gleich beantwortet
+# wird. Siehe wiki:SkillKobra.
+if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+    print(__doc__.rstrip())
+    print("\nUsage: %s        (keine Optionen)" % os.path.basename(sys.argv[0]))
+    raise SystemExit(0)
+
+
 SLICER_CONF = os.path.expanduser(
     "~/.config/AnycubicSlicerNext/AnycubicSlicerNext.conf")
 CFG = os.path.expanduser("~/.config/kobra")

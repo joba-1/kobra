@@ -157,16 +157,34 @@ def _load_cache():
         return {}
 
 
-def _live_status():
+def _info_data():
+    """The last info/report data, from the cache if fresh, else live.
+
+    Same source as `kobra status`, but returned instead of printed - for the
+    callers that need to look at a field rather than show a line. Returns None
+    if the printer does not answer, which the callers treat as "unknown", not
+    as "free": acting on a failed query is worse than doing nothing.
+    """
+    entry = _load_cache().get("info/report")
+    if entry:
+        data = (entry.get("msg") or {}).get("data")
+        if data and time.time() - entry["ts"] <= STALE_S:
+            return data
     s = connect()
     send(s, "info")
     t0 = time.time()
     while time.time() - t0 < 10:
         r = read(s, 6)
         if r and r[0] == "info/report" and r[1]:
-            print(fmt(r[1]["data"]))
-            return
-    sys.exit("no reply from printer")
+            return r[1]["data"]
+    return None
+
+
+def _live_status():
+    d = _info_data()
+    if d is None:
+        sys.exit("no reply from printer")
+    print(fmt(d))
 
 
 def cmd_status():
@@ -205,12 +223,6 @@ def cmd_status():
             print(json.dumps(v["msg"], indent=2))
         return
 
-    entry = cache.get("info/report")
-    if entry:
-        data = (entry.get("msg") or {}).get("data")
-        if data and time.time() - entry["ts"] <= STALE_S:
-            print(fmt(data))
-            return
     _live_status()
 
 
@@ -563,28 +575,8 @@ def cmd_snapshot():
 SPEEDS = {"quiet": 1, "standard": 2, "sport": 3, "fast": 3, "ludicrous": 4}
 
 
-def cmd_speed():
-    """kobra speed [quiet|standard|sport|ludicrous] - show or set."""
-    if len(sys.argv) < 3:
-        s = connect()
-        send(s, "info")
-        t0 = time.time()
-        while time.time() - t0 < 10:
-            r = read(s, 6)
-            if r and r[0] == "info/report" and r[1]:
-                m = r[1]["data"].get("print_speed_mode")
-                name = {v: k for k, v in SPEEDS.items() if k != "fast"}.get(m, "?")
-                print("print_speed_mode: %s (%s)" % (m, name))
-                return
-        sys.exit("no reply")
-
-    arg = sys.argv[2].lower()
-    mode = SPEEDS.get(arg)
-    if mode is None:
-        if arg.isdigit() and 1 <= int(arg) <= 4:
-            mode = int(arg)
-        else:
-            sys.exit("usage: kobra speed [quiet|standard|sport|ludicrous]")
+def _set_speed(mode):
+    """Ask for a speed mode and wait for the printer to acknowledge it."""
     s = connect()
     send(s, "print", "update",
          data={"taskid": "-1", "settings": {"print_speed_mode": mode}})
@@ -592,9 +584,93 @@ def cmd_speed():
     while time.time() - t0 < 10:
         r = read(s, 6)
         if r and r[0].startswith("print/") and r[1]:
-            print("speed -> %s (%s)" % (mode, r[1].get("state")))
-            return
-    sys.exit("no confirmation received")
+            return r[1].get("state")
+    return None
+
+
+def _speed_mode_name(arg):
+    mode = SPEEDS.get(arg.lower())
+    if mode is None and arg.isdigit() and 1 <= int(arg) <= 4:
+        mode = int(arg)
+    if mode is None:
+        sys.exit("unknown speed mode %r - use quiet|standard|sport|ludicrous"
+                 % arg)
+    return mode
+
+
+def _speed_window(argv):
+    """Run <slow> for a range of layers of the RUNNING print, then restore.
+
+    For a job whose gcode was sliced without the slowdown it needed: once the
+    file is on the printer, the speed mode is the only lever left, because it
+    multiplies every feedrate in the file.
+
+    Restores <fast> and exits as soon as the printer goes free - finished,
+    cancelled or faulted. Leaving a print crawling because the watcher lost
+    track is worse than not slowing it at all.
+    """
+    if len(argv) < 2:
+        sys.exit("usage: kobra speed --window <from-layer> <until-layer> "
+                 "[slow-mode] [fast-mode]")
+    frm, until = int(argv[0]), int(argv[1])
+    slow = _speed_mode_name(argv[2] if len(argv) > 2 else "quiet")
+    fast = _speed_mode_name(argv[3] if len(argv) > 3 else "standard")
+
+    def state():
+        """(free?, layer). free is None when the printer did not answer."""
+        d = _info_data()
+        if d is None:
+            return None, None
+        pr = d.get("project") or {}
+        return d.get("state") == "free", pr.get("curr_layer")
+
+    def wait_for(layer):
+        """True when the layer is reached, False when the printer went free."""
+        while True:
+            free, cur = state()
+            if free:
+                return False
+            if cur is not None and cur >= layer:
+                return True
+            time.sleep(20)
+
+    print("speed window: %s from layer %d, %s from layer %d"
+          % (SPEED_NAMES.get(slow, slow), frm, SPEED_NAMES.get(fast, fast),
+             until))
+    if not wait_for(frm):
+        print("printer free before layer %d - nothing to do" % frm)
+        return
+    print("layer %d: -> %s (%s)" % (frm, SPEED_NAMES.get(slow, slow),
+                                    _set_speed(slow)))
+    reached = wait_for(until)
+    print("layer %d: window over" % until if reached
+          else "printer free during the window")
+    print("restoring %s (%s)" % (SPEED_NAMES.get(fast, fast), _set_speed(fast)))
+
+
+def cmd_speed():
+    """kobra speed [quiet|standard|sport|ludicrous] - show or set.
+
+    kobra speed --window FROM UNTIL [SLOW] [FAST] slows a range of layers of
+    the running print down and puts the speed back afterwards. It blocks for
+    as long as the window lasts, so it belongs in the background.
+    """
+    if len(sys.argv) > 2 and sys.argv[2] == "--window":
+        return _speed_window(sys.argv[3:])
+
+    if len(sys.argv) < 3:
+        d = _info_data()
+        if d is None:
+            sys.exit("no reply")
+        m = d.get("print_speed_mode")
+        print("print_speed_mode: %s (%s)" % (m, SPEED_NAMES.get(m, "?")))
+        return
+
+    mode = _speed_mode_name(sys.argv[2])
+    st = _set_speed(mode)
+    if st is None:
+        sys.exit("no confirmation received")
+    print("speed -> %s (%s)" % (mode, st))
 
 
 FANS = {"part": "fan_speed_pct",
@@ -1172,7 +1248,24 @@ def cmd_help():
             print("  %-36s %s" % (sig.strip(), zweck.strip()))
         print()
     print("kobra help <command>   full description of one command")
-    print("Slicing and printing are separate tools: kobra-slice, kobra-print.")
+    # kobra ist der MQTT-Draht zum Drucker und sonst nichts. Alles, was eine
+    # andere Abhaengigkeit braucht - der Slicer, OpenSCAD, eine Mail - ist ein
+    # eigenes Programm. Wer hier sucht, soll trotzdem finden, wo es steht.
+    print("""
+kobra talks MQTT to the printer, and nothing else. Everything with another
+dependency is its own program - each one answers --help:
+
+  kobra-slice     gcode from a model or 3mf (needs the slicer)
+  kobra-3mf       build a multi-material 3mf from STLs (needs the slicer)
+  kobra-print     upload a sliced file and start it
+  kobra-profiles  compare and move settings between the GUI and the CLI
+  kobra-watch.py  watch a running print and mail when something is off
+  kobra-mail-shots  mail chamber snapshots, ad hoc or from another script
+  kobra-dimcal    dimensional calibration: print rings, measure, get the rule
+  kobra-logger    the systemd --user service that feeds status and log
+  kobra-setup     extract the printer credentials, once per machine
+
+ausfuehrlich: wiki:SkillKobra""")
 
 
 

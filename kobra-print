@@ -7,6 +7,10 @@ Upload and start are two separate steps in the printer's protocol; this does
 both. Prints the printer's own reply so a refusal is visible rather than silent.
 """
 import argparse
+
+# Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
+# hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
+EPILOG = "ausfuehrlich: wiki:SkillKobra"
 import hashlib
 import json
 import os
@@ -338,7 +342,7 @@ def check_speed_mode(path):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(epilog=EPILOG)
     ap.add_argument("gcode")
     ap.add_argument("--slot", type=int, default=None,
                     help="ACE filament slot 1-4, left to right (see 'kobra slots')")
