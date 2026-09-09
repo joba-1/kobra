@@ -42,9 +42,95 @@ ap.add_argument("--l1-shots", type=int, default=0, metavar="N",
                 help="take N chamber snapshots during layer 1 and mail them "
                      "once layer 2 starts (0 = off)")
 ap.add_argument("--job", default="", help="gcode name, logged only")
+ap.add_argument("--no-done-mail", action="store_true",
+                help="stay silent when the print finishes cleanly. The "
+                     "completion mail is ON by default: a run that ends "
+                     "without any alert used to send nothing at all, which "
+                     "is indistinguishable from a watchdog that died")
+ap.add_argument("--gcode", default="", metavar="PATH",
+                help="the sliced file, to derive a per-layer stall budget "
+                     "from instead of the flat --stall-max. Strongly "
+                     "preferred: on a part whose layers range from 0.6 to 78 "
+                     "minutes, no single number can be both quiet and useful")
 a = ap.parse_args()
 
 INIT_MAX, L1_MAX, STALL_MAX = a.init_max * 60, a.l1_max * 60, a.stall_max * 60
+
+# Budget for one layer = its own predicted time, plus room. The margin matters
+# more than the factor: it is what keeps a 40-second layer from alerting after
+# a minute, while still catching a hang in the fast layers within ~10 min
+# instead of the 90 a flat threshold would need for this part's slowest layer.
+STALL_FACTOR = 1.3
+STALL_MARGIN = 10 * 60
+
+
+def layer_times(path):
+    """Predicted seconds per layer, read out of the gcode.
+
+    Sums the XY move lengths over their sticky feedrate - the same replay the
+    firmware does - and adds 7 % for acceleration, which the naive sum cannot
+    know about. Checked against reality on 2026-09-06: layer 1 of the
+    WallboxDeckel was predicted at 66.6 min and took 67.0, an error of 0.6 %.
+
+    Returns [] if the file cannot be read; the caller then falls back to the
+    flat --stall-max rather than running with no stall check at all.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().split("\n")
+    except OSError:
+        return []
+    out, x, y, f, t = [], None, None, None, 0.0
+    started = False
+    for line in lines:
+        if line.startswith(";LAYER_CHANGE"):
+            if started:
+                out.append(t * 1.07)
+            started, t = True, 0.0
+            continue
+        if not started or line[:2] not in ("G1", "G0"):
+            continue
+        d = dict((m[0], float(m[1]))
+                 for m in re.findall(r"([XYF])(-?[\d.]+)", line))
+        if "F" in d:
+            f = d["F"]
+        nx, ny = d.get("X", x), d.get("Y", y)
+        if None not in (x, y, nx, ny) and f:
+            dist = ((nx - x) ** 2 + (ny - y) ** 2) ** 0.5
+            if dist:
+                t += dist / f * 60
+        if nx is not None:
+            x = nx
+        if ny is not None:
+            y = ny
+    if started:
+        out.append(t * 1.07)
+    return out
+
+
+LAYER_S = layer_times(a.gcode) if a.gcode else []
+
+
+# Measured 2026-09-07 on a frame print whose every layer is geometrically
+# identical, three interleaved standard control blocks agreeing to 1.3 %.
+# Mode 4 is NOT faster than standard while mode 3 is 30 % faster than both. It
+# is accepted and echoed back, and the touchscreen offers no way to pick it -
+# an unimplemented protocol value rather than a mislabelled mode, so its factor
+# is 1.0 by measurement and not by fallback. Without this, a print switched to quiet takes twice
+# as long as its own gcode says and the budget below fires on a healthy job:
+# that is exactly what happened on 2026-09-06, layer 25.
+SPEED_FACTOR = {1: 0.513, 2: 1.000, 3: 1.300, 4: 1.006}
+
+
+def stall_budget(layer, mode=2):
+    """Seconds the given layer may take before it counts as hung."""
+    if not LAYER_S:
+        return STALL_MAX
+    i = min(max(layer, 1), len(LAYER_S)) - 1
+    # An unknown mode falls back to 1.0 rather than guessing: too generous is
+    # a late alert, too tight is a false one, and the false one is what makes
+    # an operator stop reading the mails.
+    return (LAYER_S[i] / SPEED_FACTOR.get(mode, 1.0)) * STALL_FACTOR + STALL_MARGIN
 slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label).strip("-").lower()
 EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
 MAILER = os.path.expanduser("~/bin/send-mail.py")
@@ -77,6 +163,18 @@ def run(cmd, timeout=90):
 
 def status():
     return run(["kobra", "status"], 60)
+
+
+def speed_mode(txt):
+    """The printer's speed mode from a `kobra status` block; 2 when absent.
+
+    kobra status prints the line only when the mode is NOT standard, so its
+    absence is the normal case and means 2. Reading it matters because the
+    mode multiplies every feedrate in the gcode, and the budgets below are
+    computed from the gcode.
+    """
+    m = re.search(r"speed:\s*\S+\s*\((\d+)\)", txt)
+    return int(m.group(1)) if m else 2
 
 
 def parse(txt):
@@ -315,11 +413,24 @@ def once(key):
         return False
     fired.add(key)
     return True
-log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%.0fm shots=%d"
-    % (a.label, a.job or "?", a.init_max, a.l1_max, a.stall_max, a.l1_shots))
+log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%s shots=%d"
+    % (a.label, a.job or "?", a.init_max, a.l1_max,
+       ("per-layer from gcode" if LAYER_S else "%.0fm" % a.stall_max),
+       a.l1_shots))
+if LAYER_S:
+    log("  %d Schichten aus dem gcode: langsamste %.0f min, Median %.1f min, "
+        "Summe %.1f h - Budget je Schicht = %.1fx + %.0f min"
+        % (len(LAYER_S), max(LAYER_S) / 60,
+           sorted(LAYER_S)[len(LAYER_S) // 2] / 60, sum(LAYER_S) / 3600,
+           STALL_FACTOR, STALL_MARGIN / 60))
+elif a.gcode:
+    log("  WARNUNG: %s nicht lesbar - zurueck auf pauschal %.0f min"
+        % (a.gcode, a.stall_max))
 
 while True:
-    printer, state, layer, total = parse(status())
+    status_txt = status()
+    printer, state, layer, total = parse(status_txt)
+    mode = speed_mode(status_txt)
     now = time.time()
     now_dt = datetime.datetime.now().astimezone()
 
@@ -419,12 +530,19 @@ while True:
             log("print finished after %.1f min (layer %d/%d)%s"
                 % ((now - t0) / 60, last_layer, last_total,
                    " - with alerts along the way" if alerted else ""))
-            if alerted:
+            # Sent for a clean run too, since 2026-09-07. Silence on
+            # success was meant to avoid noise, but one mail per print is not
+            # noise - and "no mail" was ambiguous in the worst way: it looked
+            # identical to a watchdog that had quietly died, which is the one
+            # failure this tool exists to prevent.
+            if not a.no_done_mail:
                 send_mail("Kobra: %s fertig (Schicht %d/%d)"
                           % (a.label, last_layer, last_total),
-                          "Der Druck ist durchgelaufen. Unterwegs gab es "
-                          "Meldungen - siehe die frueheren Mails und "
-                          "%s.\n\n" % LOG + status())
+                          ("Der Druck ist durchgelaufen. Unterwegs gab es "
+                           "Meldungen - siehe die frueheren Mails und %s.\n\n"
+                           % LOG if alerted else
+                           "Der Druck ist ohne Zwischenfall durchgelaufen "
+                           "(%.1f min).\n\n" % ((now - t0) / 60)) + status())
             sys.exit(1 if alerted else 0)
         alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
@@ -450,12 +568,19 @@ while True:
         alert("Kobra: %s - erste Schicht dauert zu lange" % a.label,
               "Die erste Schicht laeuft seit %.0f Minuten." % a.l1_max)
 
-    if last_layer >= 2 and now - last_layer_at > STALL_MAX and once("stall"):
+    budget = stall_budget(last_layer, mode)
+    if last_layer >= 2 and now - last_layer_at > budget and once("stall"):
         alerted = True
         alert("Kobra: %s - Schichtzaehler steht (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
-              "Seit %.0f Minuten keine neue Schicht - der Druck haengt vermutlich."
-              % ((now - last_layer_at) / 60))
+              "Seit %.0f Minuten keine neue Schicht - erwartet waren fuer "
+              "diese Schicht %.0f Minuten (Geschwindigkeitsmodus %d, Faktor "
+              "%.3f), das Budget lag bei %.0f. Der Druck haengt vermutlich."
+              % ((now - last_layer_at) / 60,
+                 (LAYER_S[min(last_layer, len(LAYER_S)) - 1] / 60
+                  / SPEED_FACTOR.get(mode, 1.0) if LAYER_S else 0),
+                 mode, SPEED_FACTOR.get(mode, 1.0),
+                 budget / 60))
 
     # Ganz am Ende: eine haengende Kamera darf die Fehlererkennung oben nicht
     # verzoegern. Und gezaehlt werden Versuche, nicht Erfolge - sonst bleibt
