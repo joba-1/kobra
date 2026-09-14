@@ -325,6 +325,51 @@ def build_process(args, workdir):
     if args.brim is False:
         d["brim_type"] = "no_brim"
         d["brim_width"] = "0"
+    # Stuetzen. Das Profil hat sie aus, und das ist fuer fast alles hier
+    # richtig - aber nicht fuer verwundene Flaechen. Am Propeller des
+    # Flugkreisels (2026-09-11) kraeuselten sich die Blattunterseiten so
+    # stark, dass das Teil zwar flog, aber aerodynamisch unbrauchbar war.
+    # Der Slicer hatte die Stellen korrekt als 2,4 % "Overhang wall"
+    # ausgewiesen; diese Zahl beschreibt das Problem und ist keine Freigabe.
+    if args.support is not None:
+        if args.support == "none":
+            d["enable_support"] = "0"
+        else:
+            d["enable_support"] = "1"
+            d["support_type"] = {"auto": "normal(auto)",
+                                 "plate": "normal(auto)",
+                                 "tree": "tree(auto)"}[args.support]
+            # "plate" stuetzt nur vom Bett aus, beruehrt das Teil also nie
+            # von unten auf halber Hoehe - schont Oberflaechen, kann aber
+            # eine freistehende Kragung nicht erreichen.
+            d["support_on_build_plate_only"] = "1" if args.support == "plate" else "0"
+    if args.support_angle is not None:
+        d["support_threshold_angle"] = str(args.support_angle)
+    # Abloesbarkeit. Das Profil gibt 0.15 mm Abstand und 3 dichte
+    # Kontaktschichten vor - bei 0.2 mm Schichthoehe ist der Abstand also
+    # kleiner als eine Lage, und die Stuetze verschweisst mit der Flaeche
+    # darueber. An einem Propellerblatt von 1.6 mm Dicke laesst sich das
+    # nicht mehr trennen, ohne die Flaeche zu beschaedigen (2026-09-12).
+    # Der Preis ist bekannt und gegenlaeufig: mehr Abstand heisst mehr
+    # Durchhang auf der gestuetzten Flaeche.
+    if args.support_gap is not None:
+        d["support_top_z_distance"] = str(args.support_gap)
+    if args.support_interface is not None:
+        d["support_interface_top_layers"] = str(args.support_interface)
+        d["support_interface_bottom_layers"] = str(args.support_interface)
+    if args.support_interface_spacing is not None:
+        d["support_interface_spacing"] = str(args.support_interface_spacing)
+    # Muster und Winkel der Kontaktschicht. Der Sinn ist nicht Kosmetik:
+    # laufen die Stuetzbahnen PARALLEL zu den Bauteilbahnen darueber, liegt
+    # jede Bauteilbahn entweder ganz auf oder haengt ganz in der Luecke. Quer
+    # dazu kreuzt jede Bauteilbahn die Stuetzen in regelmaessigen Abstaenden
+    # und wird wie eine Bruecke ueber eng stehenden Pfeilern getragen. Damit
+    # laesst sich die Beruehrflaeche klein halten, ohne den Abstand zu
+    # vergroessern - der wuerde die Bahn absacken lassen (2026-09-12).
+    if args.support_interface_pattern is not None:
+        d["support_interface_pattern"] = args.support_interface_pattern
+    if args.support_pattern_angle is not None:
+        d["support_angle"] = str(args.support_pattern_angle)
     if args.walls is not None:
         # `is not None`, nicht Truthiness: --walls 0 ist gueltig (gar keine
         # Perimeter, fuer Duennwand-/Infill-Tests) und wuerde sonst still
@@ -722,6 +767,15 @@ def gcode_info(path):
         "filament used [mm]": "filament_mm",
         "layer_height": "layer_height",
         "brim_type": "brim_type",
+        "enable_support": "enable_support",
+        "support_type": "support_type",
+        "support_on_build_plate_only": "support_plate_only",
+        "support_threshold_angle": "support_angle",
+        "support_top_z_distance": "support_gap",
+        "support_interface_top_layers": "support_iface",
+        "support_interface_spacing": "support_iface_sp",
+        "support_interface_pattern": "support_iface_pat",
+        "support_angle": "support_pat_angle",
         "skirt_loops": "skirt_loops",
         "wall_loops": "wall_loops",
         "outer_wall_speed": "outer_wall_speed",
@@ -798,6 +852,48 @@ def main():
                     help="Rand erzwingen (sonst gilt der Profilwert)")
     ap.add_argument("--no-brim", dest="brim", action="store_false",
                     help="Rand unterdruecken, auch wenn das Profil einen hat")
+    ap.add_argument("--support", nargs="?", const="plate", default=None,
+                    choices=["auto", "plate", "tree", "none"],
+                    help="Stuetzen einschalten (Profilvorgabe ist aus). "
+                         "Ohne Wert = 'plate': nur vom Bett aus, das schont "
+                         "Oberflaechen. 'auto' stuetzt auch auf dem Teil, "
+                         "'tree' als Baumstruktur (weniger Material, leichter "
+                         "abzuloesen), 'none' erzwingt aus. Verwundene "
+                         "Flaechen wie Propellerblaetter brauchen das: dort "
+                         "kraeuselt sich die frei liegende Vorderkante jeder "
+                         "Schicht beim Abkuehlen, auch wenn der Streifen "
+                         "grossteils auf der Vorschicht aufliegt")
+    ap.add_argument("--support-angle", type=int, default=None, metavar="GRAD",
+                    help="Schwellwinkel, ab dem gestuetzt wird (Profil: 30). "
+                         "Kleiner = mehr Stuetzen")
+    ap.add_argument("--support-gap", type=float, default=None, metavar="MM",
+                    help="Abstand zwischen Stuetze und Bauteil (Profil: 0.15). "
+                         "Weniger als eine Schichthoehe laesst die Stuetze mit "
+                         "der Flaeche verschweissen; 0.2 bis 0.3 macht sie "
+                         "abloesbar, kostet aber Oberflaeche")
+    ap.add_argument("--support-interface", type=int, default=None, metavar="N",
+                    help="dichte Kontaktschichten zwischen Stuetze und Teil "
+                         "(Profil: 3). 0 = keine, dann laesst sich die Stuetze "
+                         "abziehen statt abbrechen - die gestuetzte Flaeche "
+                         "wird dafuer rauher")
+    ap.add_argument("--support-interface-pattern", default=None,
+                    choices=["auto", "rectilinear", "concentric",
+                             "rectilinear interlaced", "grid"],
+                    help="Muster der Kontaktschicht (Profil: auto). "
+                         "'rectilinear' zusammen mit --support-pattern-angle "
+                         "laesst die Stuetzbahnen quer zu den Bauteilbahnen "
+                         "laufen, so dass jede von ihnen regelmaessig "
+                         "aufliegt statt in Luecken zu haengen")
+    ap.add_argument("--support-pattern-angle", type=int, default=None,
+                    metavar="GRAD",
+                    help="Drehung des Stuetzmusters in der Ebene (Profil: 0). "
+                         "Die Bauteilfuellung liegt ueblicherweise auf 45 "
+                         "Grad, also kreuzt 0 oder 90 sie")
+    ap.add_argument("--support-interface-spacing", type=float, default=None,
+                    metavar="MM",
+                    help="Bahnabstand in den Kontaktschichten (Profil: 0.2, "
+                         "also praktisch geschlossen). Groesser = weniger "
+                         "Beruehrung, leichter zu loesen")
     ap.add_argument("--skirt", type=int, default=0, help="skirt loops")
     ap.add_argument("--no-orient", action="store_true",
                     help="do not auto-pick the flattest orientation")
@@ -1168,6 +1264,25 @@ def main():
                   % (info.get("outer_wall_speed", "?"), len(capped)))
             print("  brim       %s   skirt %s" % (info.get("brim_type", "?"),
                                                   info.get("skirt_loops", "?")))
+            # Aus dem gcode zurueckgelesen, nicht aus der Anforderung
+            # wiederholt - sonst meldet die Zusammenfassung etwas, das
+            # der Slicer womoeglich gar nicht uebernommen hat.
+            if info.get("enable_support") == "1":
+                print("  stuetzen   %s ab %s Grad%s"
+                      % (info.get("support_type", "?"),
+                         info.get("support_angle", "?"),
+                         ", nur vom Bett"
+                         if info.get("support_plate_only") == "1" else ""))
+                print("             Abstand %s mm, %s Kontaktschichten"
+                      " mit %s mm Bahnabstand, Muster %s bei %s Grad"
+                      % (info.get("support_gap", "?"),
+                         info.get("support_iface", "?"),
+                         info.get("support_iface_sp", "?"),
+                         info.get("support_iface_pat", "?"),
+                         info.get("support_pat_angle", "?")))
+            elif args.support not in (None, "none"):
+                print("  stuetzen   AUS - --support %s NICHT uebernommen"
+                      % args.support)
             print("  walls      %s per side%s"
                   % (info.get("wall_loops", "?"),
                      "" if info["walls"] is None else " (set by --walls)"))
