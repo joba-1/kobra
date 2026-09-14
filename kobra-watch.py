@@ -37,16 +37,31 @@ ap.add_argument("--label", required=True,
                 help="name used in mail subjects and the log file name")
 ap.add_argument("--init-max", type=float, default=25,
                 help="minutes for mesh+heat-up until layer 1 must have started")
-ap.add_argument("--l1-max", type=float, default=50,
+ap.add_argument("--l1-max", type=float, default=50,  # nur ohne --gcode
                 help="minutes the first layer itself may take")
 ap.add_argument("--stall-max", type=float, default=45,
                 help="minutes the layer counter may stand still")
 ap.add_argument("--poll", type=float, default=30, help="seconds between polls")
 ap.add_argument("--shots", type=int, default=0, metavar="N",
-                help="mail N chamber snapshots at four moments: the first "
-                     "layer, every alert, every --shot-every minutes as a "
-                     "sign of life, and the finished plate. Delegates to "
-                     "kobra-mail-shots, which only reads. 0 = off")
+                help="mail N chamber snapshots at three moments: the first "
+                     "layer, every alert, and every --shot-every minutes as "
+                     "a sign of life. Delegates to kobra-mail-shots, which "
+                     "only reads. 0 = off. The finished plate is NOT covered "
+                     "by this - see --done-shots, which is on by default")
+ap.add_argument("--start-shots", type=int, default=3, metavar="N",
+                help="snapshots mailed once layer 2 has begun, regardless of "
+                     "--shots (default %(default)s, 0 = off). Layer 2 rather "
+                     "than layer 1: by then the first layer is finished and "
+                     "visible as a whole, which is what tells you whether it "
+                     "stuck - a picture taken during layer 1 shows half a "
+                     "layer and answers nothing")
+ap.add_argument("--done-shots", type=int, default=3, metavar="N",
+                help="snapshots of the finished plate, mailed whenever the "
+                     "print ends - normally or early - regardless of --shots "
+                     "(default %(default)s, 0 = off). The result is the one "
+                     "thing the log cannot show, and a run watched without "
+                     "--shots used to end with a completion mail that showed "
+                     "nothing at all")
 ap.add_argument("--shot-every", type=float, default=30, metavar="MIN",
                 help="interval for the periodic sign-of-life mail (default "
                      "%(default)s, needs --shots)")
@@ -235,17 +250,22 @@ def send_mail(subject, body, attach=()):
         return False
 
 
-def mail_shots(*extra):
+def mail_shots(*extra, anzahl=None):
     """Eine Aufnahmeserie anstossen, ohne auf sie zu warten.
 
     Ausgelagert nach kobra-mail-shots, damit dieselbe Serie auch von Hand und
     aus anderen Skripten kommt. Abgekoppelt gestartet: die Serie laeuft
     Minuten, und solange darf die Fehlererkennung hier nicht stillstehen.
+
+    anzahl uebergeht --shots. Das braucht der Abschluss: das Ergebnis ist das
+    einzige, was aus dem Log nicht hervorgeht, und es soll auch dann kommen,
+    wenn waehrend des Drucks bewusst keine Bilder gewuenscht waren.
     """
-    if not a.shots:
+    n = a.shots if anzahl is None else anzahl
+    if not n:
         return
     cmd = [os.path.expanduser("~/bin/kobra-mail-shots"),
-           "--shots", str(a.shots), "--label", a.label] + [str(x) for x in extra]
+           "--shots", str(n), "--label", a.label] + [str(x) for x in extra]
     try:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
@@ -447,10 +467,16 @@ def once(key):
         return False
     fired.add(key)
     return True
-log("watchdog started label=%s job=%s init=%.0fm l1=%.0fm stall=%s shots=%d"
-    % (a.label, a.job or "?", a.init_max, a.l1_max,
+log("watchdog started label=%s job=%s init=%.0fm l1=%s stall=%s "
+    "shots=%d done-shots=%d"
+    % (a.label, a.job or "?", a.init_max,
+       ("%.0fm from gcode" % (stall_budget(1) / 60) if LAYER_S
+        else "%.0fm" % a.l1_max),
        ("per-layer from gcode" if LAYER_S else "%.0fm" % a.stall_max),
-       a.shots))
+       a.shots, a.done_shots))
+log("  Aufnahmen: %d bei Schicht 2, %d am Ende, %s periodisch"
+    % (a.start_shots, a.done_shots,
+       ("%d alle %.0f min" % (a.shots, a.shot_every)) if a.shots else "keine"))
 if LAYER_S:
     log("  %d Schichten aus dem gcode: langsamste %.0f min, Median %.1f min, "
         "Summe %.1f h - Budget je Schicht = %.1fx + %.0f min"
@@ -480,11 +506,17 @@ while True:
         if printing_since is None:
             printing_since = now
             log("layer 1 started after %.1f min" % ((now - t0) / 60))
-            mail_shots("--note", "Aufnahmen waehrend der ersten Schicht, zur "
-                                 "Beurteilung der Bettanhaftung. Einzelne "
-                                 "Bilder sind ueberbelichtet, weil der "
-                                 "Druckkopf vor der Linse steht - deshalb "
-                                 "mehrere.")
+        # Erst bei Schicht 2: dann liegt die erste fertig da und laesst sich
+        # als Ganzes beurteilen. Waehrend Schicht 1 zeigt das Bild eine halb
+        # gedruckte Schicht und beantwortet die Haftungsfrage nicht.
+        if last_layer >= 2 and once("start-shots"):
+            mail_shots("--note", "Aufnahmen zu Beginn von Schicht 2: die "
+                                 "erste Schicht liegt fertig da und laesst "
+                                 "sich auf Haftung und Linienverbund "
+                                 "beurteilen. Einzelne Bilder sind "
+                                 "ueberbelichtet, weil der Druckkopf vor der "
+                                 "Linse steht - deshalb mehrere.",
+                       anzahl=a.start_shots)
 
     # Only faults not reported yet. fault_events() returns
     # everything since startup on every call, so without the watermark the
@@ -571,11 +603,18 @@ while True:
                            % LOG if alerted else
                            "Der Druck ist ohne Zwischenfall durchgelaufen "
                            "(%.1f min).\n\n" % ((now - t0) / 60)) + status())
-            mail_shots("--note", "Aufnahmen der fertigen Platte.")
+            mail_shots("--note", "Aufnahmen der fertigen Platte.",
+                       anzahl=a.done_shots)
             sys.exit(1 if alerted else 0)
         alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
               "Der Drucker ist wieder frei, obwohl der Druck noch nicht fertig war.")
+        # alert() hat schon eine Serie angestossen, falls --shots gesetzt ist;
+        # ohne --shots waere von der abgebrochenen Platte sonst nichts zu
+        # sehen - und gerade dann will man sie sehen.
+        if not a.shots:
+            mail_shots("--note", "Aufnahmen der abgebrochenen Platte.",
+                       anzahl=a.done_shots)
         sys.exit(1)
 
     if printing_since is None and now - t0 > INIT_MAX and once("init"):
@@ -591,11 +630,19 @@ while True:
         mail_faults()
         sys.exit(1)
 
+    # Schicht 1 bekommt dasselbe Budget aus dem Gcode wie jede andere. Eine
+    # pauschale Minutenzahl kann das nicht: auf dem Flugkreisel-Getriebesatz
+    # sagte die Datei 22 min fuer die erste Schicht voraus, und ein --l1-max 15
+    # meldete daraufhin einen gesunden Druck als haengend (2026-09-11). Ohne
+    # --gcode bleibt es beim Flaggenwert.
+    l1_frist = stall_budget(1, mode) if LAYER_S else L1_MAX
     if (printing_since is not None and last_layer < 2
-            and now - printing_since > L1_MAX and once("l1")):
+            and now - printing_since > l1_frist and once("l1")):
         alerted = True
         alert("Kobra: %s - erste Schicht dauert zu lange" % a.label,
-              "Die erste Schicht laeuft seit %.0f Minuten." % a.l1_max)
+              "Die erste Schicht laeuft seit %.0f Minuten, erlaubt waren %.0f "
+              "(%s)." % ((now - printing_since) / 60, l1_frist / 60,
+                         "aus dem Gcode" if LAYER_S else "--l1-max"))
 
     budget = stall_budget(last_layer, mode)
     if last_layer >= 2 and now - last_layer_at > budget and once("stall"):
