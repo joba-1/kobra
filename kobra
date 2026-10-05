@@ -1475,6 +1475,7 @@ dependency is its own program - each one answers --help:
   kobra-monitor.py  watch a running print and exit at the first event
   kobra-mail-shots  mail chamber snapshots, ad hoc or from another script
   kobra-dimcal    dimensional calibration: print rings, measure, get the rule
+  kobra-selftest  record what the printer answers, check it again after an update
   kobra-logger    the systemd --user service that feeds status and log
   kobra-setup     extract the printer credentials, once per machine
 

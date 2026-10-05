@@ -23,6 +23,7 @@ this repository.
 | `kobra-watch.py` | watch one print start to finish, mail on fault/pause/stall |
 | `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or on behalf of another script |
 | `kobra-dimcal` | dimensional calibration for a material: print rings, measure, get the rule |
+| `kobra-selftest` | record what the printer answers today, check it again after a firmware or slicer update (read-only) |
 | `dimcal.scad` | the ring model `kobra-dimcal` renders |
 | `systemd/` | user units for `kobra-bridge` and `kobra-logger` |
 

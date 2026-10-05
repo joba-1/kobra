@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""kobra-selftest - record what the printer answers today, check it again after an update.
+
+  kobra-selftest record [DIR] [--sniff SEC]   save the current behaviour
+  kobra-selftest check  [DIR] [--sniff SEC]   run the same probes, compare with DIR
+
+DIR defaults to ~/.config/kobra/baseline/<date>-fw<firmware>. For `check`, the
+newest directory under ~/.config/kobra/baseline/ is used when none is given.
+
+Everything here only reads: it asks the questions `kobra status|slots|raw`
+asks, listens on the printer's topics (never publishing from the subscriber),
+grabs one camera frame and looks at local files. Nothing moves, heats or
+starts. It is safe on an idle printer and on a running print; the printer
+answers the queries either way.
+
+What is compared is the *shape*, not the values: every key path in every
+reply with its JSON type, the topics the printer publishes on, the ports and
+paths of the upload and stream URLs, and whether each tool still starts.
+Removed keys and changed types are failures (the tools read those fields);
+new keys are only noted. The firmware version itself is reported as a change,
+never as a failure.
+
+An idle printer answers `info` with `project: null`, so the fields of a
+running job are not in an idle baseline. Record once more during a print:
+
+  kobra-selftest record ~/.config/kobra/baseline/printing --sniff 40
+
+Not covered here, because they move or heat things and need someone at the
+printer: upload and start (port 18910, `md5`/`filesize`/`filetype`), `kobra
+speed`, `dry`, `setslot`, `move`. Run those by hand after the read-only
+checks pass; the list is in `kobra-selftest checklist`.
+
+Exit status of `check`: 0 when nothing failed, 1 otherwise.
+"""
+import glob, json, os, re, subprocess, sys, tempfile, time
+
+CFG = os.path.expanduser("~/.config/kobra")
+BASEDIR = CFG + "/baseline"
+SLICER = os.path.expanduser("~/.config/AnycubicSlicerNext")
+TOOLS = ["kobra", "kobra-slice", "kobra-3mf", "kobra-print", "kobra-profiles",
+         "kobra-dimcal", "kobra-mail-shots", "kobra-watch.py"]
+# read-only queries, as (type, action) for `kobra raw`
+QUERIES = [("info", "query"), ("multiColorBox", "getInfo"),
+           ("axis", "query"), ("fan", "query")]
+CHECKLIST = """\
+After the read-only check passes, with someone at the printer (smallest model):
+
+  1. kobra home; kobra move (a few mm); kobra release
+  2. kobra fan (set and read back); kobra cooldown
+  3. kobra dry on, kobra slots (remain_time in minutes), kobra dry off
+  4. kobra-print --no-start <gcode>: the panel must not stay on
+     "Downloading firmware" (X-File-Length), the upload must answer 200
+  5. kobra-print <gcode>: print/start with md5, filesize, filetype 1;
+     first layer, then kobra speed (compare the mode the printer reports)
+  6. kobra pause / resume / stop
+  7. kobra-watch.py through a whole print: layer-2 mail, alert mail,
+     the finished plate in the same mail
+  8. kobra-slice on a known STL: diff the gcode config block against an
+     earlier one (kobra-profiles helps), check the profile line it echoes
+"""
+
+
+def run(cmd, timeout=60):
+    """(returncode, stdout, stderr); returncode 124 on timeout, 127 if missing."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "timeout"
+    except FileNotFoundError:
+        return 127, "", "not found: %s" % cmd[0]
+
+
+def mask(text):
+    """Drop the upload token, so a baseline can be kept or shared."""
+    return re.sub(r"([?&]s=)[A-Za-z0-9]+", r"\1<token>", text)
+
+
+def schema(obj, path="", out=None):
+    """key path -> sorted list of JSON types. Lists contribute under path[]."""
+    if out is None:
+        out = {}
+    if isinstance(obj, dict):
+        out.setdefault(path or ".", set()).add("object")
+        for k, v in obj.items():
+            schema(v, path + "." + k, out)
+    elif isinstance(obj, list):
+        out.setdefault(path, set()).add("array")
+        for v in obj:
+            schema(v, path + "[]", out)
+    else:
+        t = ("null" if obj is None else "bool" if isinstance(obj, bool)
+             else "number" if isinstance(obj, (int, float)) else "string")
+        out.setdefault(path, set()).add(t)
+    return out
+
+
+def merge(into, new):
+    for k, v in new.items():
+        into.setdefault(k, set()).update(v)
+
+
+def parse_raw(text):
+    """`kobra raw` prints 'topic -> {json}' blocks; return a list of (topic, dict)."""
+    dec = json.JSONDecoder()
+    res, pos = [], 0
+    for m in re.finditer(r"^(\S+) -> ", text, re.M):
+        if m.start() < pos:
+            continue
+        try:
+            obj, end = dec.raw_decode(text, m.end())
+        except ValueError:
+            continue
+        pos = end
+        res.append((m.group(1), obj))
+    return res
+
+
+def normalise_url(u):
+    """http://ip:port/path?s=token -> :port/path (host and token are not the point)."""
+    m = re.match(r"https?://[^:/]+(:\d+)?(/[^?]*)", u or "")
+    return (m.group(1) or "") + m.group(2) if m else u
+
+
+def add_shape(shapes, o):
+    """Record one message: its data and its envelope, under type/action."""
+    key = "%s/%s" % (o.get("type"), o.get("action"))
+    sh = shapes.setdefault(key, {})
+    merge(sh, schema(o.get("data"), "data"))
+    for k in ("type", "action", "code", "state", "msg", "msgid", "timestamp"):
+        if k in o:
+            merge(sh, schema(o[k], "." + k))
+
+
+def probe():
+    """Run every probe; return (results, sample, shapes, topics, facts)."""
+    results = []     # (name, ok, detail)
+    shapes = {}      # "type/action" -> schema
+    samples = {}
+    topics = {}
+    facts = {}
+
+    def add(name, ok, detail=""):
+        results.append((name, ok, detail))
+
+    # the queries, with a read-only subscriber alongside to see every topic
+    sniff = None
+    if SNIFF > 0:
+        sniff = subprocess.Popen(
+            ["kobra", "mqtt", "sub", "-t", "{PUB}#", "-v", "-W", str(SNIFF)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        time.sleep(1.5)
+
+    for typ, action in QUERIES:
+        rc, out, err = run(["kobra", "raw", typ, action], timeout=30)
+        replies = parse_raw(out)
+        want = [(t, o) for t, o in replies if o.get("type") == typ]
+        if rc != 0 or not want:
+            seen = sorted({o.get("type", "?") for _, o in replies})
+            add("query %s/%s" % (typ, action), False,
+                "no reply of type %r (saw: %s) %s" % (typ, ", ".join(seen) or "nothing", err.strip()))
+            continue
+        topic, obj = want[-1]
+        code = obj.get("code")
+        add("query %s/%s" % (typ, action), code == 200, "code %s" % code)
+        samples["%s.%s" % (typ, action)] = json.loads(mask(json.dumps(obj)))
+        for _, o in replies:
+            add_shape(shapes, o)
+        if typ == "info":
+            d = obj.get("data") or {}
+            facts["firmware"] = d.get("version")
+            facts["model"] = d.get("model")
+            facts["printerName"] = d.get("printerName")
+            urls = d.get("urls") or {}
+            facts["upload_url"] = normalise_url(urls.get("fileUploadurl"))
+            facts["stream_url"] = normalise_url(urls.get("rtspUrl"))
+
+    if sniff:
+        try:
+            out, _ = sniff.communicate(timeout=SNIFF + 15)
+        except subprocess.TimeoutExpired:
+            sniff.kill()
+            out, _ = sniff.communicate()
+        dec = json.JSONDecoder()
+        for line in out.splitlines():
+            topic, _, payload = line.partition(" ")
+            suffix = re.sub(r".*/(?:printer/public|web/printer)/[^/]+/[^/]+/", "", topic)
+            entry = topics.setdefault(suffix, {"count": 0, "types": set()})
+            entry["count"] += 1
+            try:
+                o = dec.raw_decode(payload)[0]
+            except ValueError:
+                continue
+            if isinstance(o, dict):
+                entry["types"].add("%s/%s" % (o.get("type"), o.get("action")))
+                add_shape(shapes, o)
+        add("topic sniff", bool(topics), "%d topics in %d s" % (len(topics), SNIFF))
+
+    # the human-facing commands: do they still run and print something
+    for args in (["status"], ["slots"], ["last-error"], ["log"], ["help"]):
+        rc, out, err = run(["kobra"] + args, timeout=40)
+        add("kobra " + " ".join(args), rc == 0 and bool(out.strip()),
+            "rc %d%s" % (rc, "" if out.strip() else ", no output") + ("; " + err.strip()[:80] if rc else ""))
+
+    # camera: one frame, JPEG magic bytes
+    with tempfile.TemporaryDirectory() as td:
+        f = td + "/snap.jpg"
+        rc, out, err = run(["kobra", "snapshot", f], timeout=90)
+        ok = rc == 0 and os.path.exists(f) and open(f, "rb").read(3) == b"\xff\xd8\xff"
+        add("kobra snapshot", ok, out.strip() or err.strip()[:100])
+        if ok:
+            facts["_snapshot"] = open(f, "rb").read()
+
+    # our own tools still start
+    for t in TOOLS:
+        rc, out, err = run([t, "--help"], timeout=20)
+        add("%s --help" % t, rc == 0 and bool(out.strip() or err.strip()), "rc %d" % rc)
+
+    # the services
+    for unit in ("kobra-logger", "kobra-bridge"):
+        rc, out, _ = run(["systemctl", "--user", "is-active", unit])
+        add("service " + unit, out.strip() == "active", out.strip())
+    try:
+        age = time.time() - os.path.getmtime(CFG + "/last_seen.json")
+        add("logger cache fresh", age < 60, "last_seen.json is %d s old" % age)
+    except OSError as e:
+        add("logger cache fresh", False, str(e))
+
+    # slicer side: version, binary, profiles
+    try:
+        conf = open(SLICER + "/AnycubicSlicerNext.conf").read()
+        facts["slicer_version"] = re.findall(r'"version":\s*"([^"]+)"', conf)[-1]
+    except (OSError, IndexError):
+        facts["slicer_version"] = None
+    for p in ("/usr/bin/AnycubicSlicerNext",):
+        try:
+            st = os.stat(p)
+            facts["slicer_binary"] = "%d bytes, %s" % (st.st_size, time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)))
+        except OSError:
+            pass
+    prof = {}
+    for kind in ("filament", "machine", "process"):
+        files = glob.glob("%s/user/*/%s/*.json" % (SLICER, kind))
+        prof[kind] = len(files)
+        prof[kind + "_joba"] = sum(1 for f in files if "joba" in os.path.basename(f))
+    prof["kopieren"] = sum(1 for f in glob.glob(SLICER + "/user/*/*/*.json") if "Kopieren" in f)
+    facts["profiles"] = prof
+    add("slicer profiles present", prof["filament_joba"] > 0 and prof["machine_joba"] > 0,
+        "%(filament_joba)d filament, %(machine_joba)d machine, %(process_joba)d process (joba), "
+        "%(kopieren)d 'Kopieren' leftovers" % prof)
+    return results, samples, shapes, topics, facts
+
+
+def freeze(d):
+    """sets -> sorted lists, for json."""
+    if isinstance(d, dict):
+        return {k: freeze(v) for k, v in d.items()}
+    if isinstance(d, (set, tuple)):
+        return sorted(d)
+    return d
+
+
+def thaw_schema(d):
+    return {k: set(v) for k, v in d.items()}
+
+
+def newest_baseline():
+    dirs = [d for d in glob.glob(BASEDIR + "/*") if os.path.exists(d + "/meta.json")]
+    return max(dirs, key=lambda d: os.path.getmtime(d + "/meta.json")) if dirs else None
+
+
+def record(dirname):
+    results, samples, shapes, topics, facts = probe()
+    fw = facts.get("firmware") or "unknown"
+    dirname = dirname or "%s/%s-fw%s" % (BASEDIR, time.strftime("%Y-%m-%d"), fw)
+    os.makedirs(dirname + "/samples", exist_ok=True)
+    snap = facts.pop("_snapshot", None)
+    if snap:
+        open(dirname + "/snapshot.jpg", "wb").write(snap)
+    meta = {"recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "facts": facts,
+            "results": [{"name": n, "ok": ok, "detail": d} for n, ok, d in results]}
+    json.dump(meta, open(dirname + "/meta.json", "w"), indent=2, ensure_ascii=False)
+    json.dump({k: freeze(v) for k, v in shapes.items()}, open(dirname + "/shapes.json", "w"), indent=1, sort_keys=True)
+    json.dump(freeze(topics), open(dirname + "/topics.json", "w"), indent=1, sort_keys=True)
+    for k, v in samples.items():
+        json.dump(v, open("%s/samples/%s.json" % (dirname, k), "w"), indent=2, ensure_ascii=False)
+    for n, ok, d in results:
+        print("%-5s %-28s %s" % ("ok" if ok else "FAIL", n, d))
+    print("\nfirmware %s, slicer %s -> %s" % (fw, facts.get("slicer_version"), dirname))
+    bad = [n for n, ok, _ in results if not ok]
+    if bad:
+        print("note: %d probe(s) failed already while recording: %s" % (len(bad), ", ".join(bad)))
+    return 1 if bad else 0
+
+
+def check(dirname):
+    dirname = dirname or newest_baseline()
+    if not dirname or not os.path.exists(dirname + "/meta.json"):
+        sys.exit("no baseline found (run: kobra-selftest record)")
+    base = json.load(open(dirname + "/meta.json"))
+    bshapes = {k: thaw_schema(v) for k, v in json.load(open(dirname + "/shapes.json")).items()}
+    btopics = json.load(open(dirname + "/topics.json"))
+    results, _, shapes, topics, facts = probe()
+    facts.pop("_snapshot", None)
+    failed = 0
+    lines = []
+
+    def note(level, name, detail=""):
+        nonlocal failed
+        if level == "FAIL":
+            failed += 1
+        lines.append((level, name, detail))
+
+    for n, ok, d in results:
+        note("ok" if ok else "FAIL", n, d)
+
+    bfacts = base["facts"]
+    for k in ("firmware", "slicer_version", "slicer_binary", "model", "printerName"):
+        if bfacts.get(k) != facts.get(k):
+            note("INFO", "changed: " + k, "%s -> %s" % (bfacts.get(k), facts.get(k)))
+    for k in ("upload_url", "stream_url"):
+        if bfacts.get(k) != facts.get(k):
+            note("FAIL", "changed: " + k, "%s -> %s" % (bfacts.get(k), facts.get(k)))
+    for k, v in (bfacts.get("profiles") or {}).items():
+        now = (facts.get("profiles") or {}).get(k, 0)
+        if k != "kopieren" and now < v:
+            note("FAIL", "profiles: " + k, "%d -> %d (vanished again? see AGENTS.md)" % (v, now))
+
+    for typ in sorted(set(bshapes) | set(shapes)):
+        if typ not in shapes:
+            note("WARN", "no longer seen: " + typ, "(only a broadcast, may need a different state)")
+            continue
+        if typ not in bshapes:
+            note("INFO", "new message type: " + typ)
+            continue
+        old, new = bshapes[typ], shapes[typ]
+        for path in sorted(set(old) - set(new)):
+            note("FAIL", "key gone in %s" % typ, path)
+        for path in sorted(set(new) - set(old)):
+            note("INFO", "new key in %s" % typ, "%s %s" % (path, sorted(new[path])))
+        for path in sorted(set(old) & set(new)):
+            o, n = old[path] - {"null"}, new[path] - {"null"}
+            if o and n and o != n:
+                note("FAIL", "type changed in %s" % typ, "%s: %s -> %s" % (path, sorted(o), sorted(n)))
+    for t in sorted(set(btopics) - set(topics)):
+        note("WARN", "topic not seen", t)
+    for t in sorted(set(topics) - set(btopics)):
+        note("INFO", "new topic", t)
+
+    for level, name, detail in lines:
+        print("%-5s %-34s %s" % (level, name, detail))
+    print("\nbaseline %s (%s, firmware %s)" % (dirname, base["recorded"], bfacts.get("firmware")))
+    print("%d failure(s)" % failed if failed else "all checks passed")
+    return 1 if failed else 0
+
+
+SNIFF = 20
+
+
+def main():
+    global SNIFF
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if "--sniff" in rest:
+        i = rest.index("--sniff")
+        try:
+            SNIFF = int(rest[i + 1])
+        except (IndexError, ValueError):
+            sys.exit("--sniff needs a number of seconds")
+        del rest[i:i + 2]
+    dirname = os.path.expanduser(rest[0]) if rest else None
+    if cmd == "record":
+        return record(dirname)
+    if cmd == "check":
+        return check(dirname)
+    if cmd == "checklist":
+        print(CHECKLIST)
+        return 0
+    sys.exit("usage: kobra-selftest record|check [DIR] [--sniff SEC] | checklist")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
