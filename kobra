@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kobra S1 LAN control over the printer's own MQTT broker (no cloud)."""
 import socket, ssl, struct, time, json, os, uuid, sys, subprocess, textwrap
+import shutil, tempfile
 import urllib.request, urllib.error
 
 try:
@@ -347,7 +348,7 @@ def cmd_slots():
         if r and r[0].startswith("multiColorBox") and r[1]:
             for box in r[1]["data"]["multi_color_box"]:
                 dry = box.get("drying_status", {})
-                dtxt = ("%sC, %ss left" % (dry.get("target_temp"), dry.get("remain_time"))
+                dtxt = ("%sC, %s min left" % (dry.get("target_temp"), dry.get("remain_time"))
                         if dry.get("status") else "off")
                 print("box %s  temp %sC  humidity %s  drying: %s" % (
                     box["id"], box.get("temp"), box.get("humidity"), dtxt))
@@ -390,6 +391,90 @@ def cmd_raw():
         r = read(s, 5)
         if r and r[1] and r[0] != "response":
             print(r[0], "->", json.dumps(r[1], indent=2, ensure_ascii=False))
+
+
+
+# kobra-bridge.service: plain 127.0.0.1:1884 -> mTLS printer:9883. Not 1883:
+# a local 1883 is where everyone expects the house broker, and the bridge
+# must never be mistaken for it (see wiki:Job4Retirement).
+BRIDGE_PORT = 1884
+
+
+def _local_port_open(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def _temp_bridge():
+    """Start a private socat bridge on a free local port; return (proc, port)."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    proc = subprocess.Popen(
+        ["socat", "TCP-LISTEN:%d,bind=127.0.0.1,reuseaddr,fork" % port,
+         "OPENSSL:%s:%d,cert=%s/client-combined.pem,verify=0,commonname="
+         % (HOST, PORT, CFG)],
+        stderr=subprocess.DEVNULL)
+    for _ in range(40):
+        if _local_port_open(port):
+            return proc, port
+        time.sleep(0.05)
+    proc.kill()
+    sys.exit("could not start a temporary socat bridge (is socat installed?)")
+
+
+def cmd_mqtt():
+    """kobra mqtt sub|pub [mosquitto args] - mosquitto_sub/_pub to the printer.
+
+    The mosquitto clients cannot do the printer's TLS themselves: its server
+    certificate is marked for client use only, so OpenSSL rejects it (error
+    26), and without --cafile mosquitto silently sends the login in plain
+    text. This goes through the plain-MQTT bridge on 127.0.0.1:1884
+    (kobra-bridge.service); if that is not running, a temporary socat bridge
+    lives for the duration of the call. Works the same on every host.
+
+    Host, port and credentials are set here, through a private config file
+    (mode 600, deleted afterwards) that the client finds via XDG_CONFIG_HOME,
+    so the password never shows up in ps or the shell history. (mosquitto
+    2.0 does not read a MOSQUITTO_PASSWORD variable.) In the arguments,
+    {PUB} and {CMD} expand to the printer's topic prefixes (replies from /
+    requests to the printer, both ending in '/'):
+
+      kobra mqtt sub -t '{PUB}#' -v
+      kobra mqtt sub -t '{PUB}info/report' -C 1 -W 10 &
+      kobra mqtt pub -t '{CMD}info' -m '{"type":"info","action":"query","timestamp":0,"msgid":"1","data":null}'
+    """
+    argv = sys.argv[2:]
+    if not argv or argv[0] not in ("sub", "pub"):
+        sys.exit("usage: kobra mqtt sub|pub [mosquitto_sub/_pub args]")
+    tool = "mosquitto_" + argv[0]
+    rest = [a.replace("{PUB}", PUB).replace("{CMD}", CMD) for a in argv[1:]]
+    proc = None
+    port = BRIDGE_PORT
+    if not _local_port_open(port):
+        proc, port = _temp_bridge()
+    tmp = tempfile.mkdtemp(prefix="kobra-mqtt-")
+    fd = os.open(os.path.join(tmp, tool), os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("-h 127.0.0.1\n-p %d\n-u %s\n-P %s\n"
+                % (port, USER.decode(), PASS.decode()))
+    env = dict(os.environ, XDG_CONFIG_HOME=tmp)
+    try:
+        rc = subprocess.call([tool] + rest, env=env)
+    except FileNotFoundError:
+        rc = 127
+        print("%s not found (package mosquitto-clients)" % tool, file=sys.stderr)
+    except KeyboardInterrupt:
+        rc = 130
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if proc:
+            proc.terminate()
+    sys.exit(rc)
 
 
 def camera_is_on(timeout=2.0, tries=3):
@@ -966,6 +1051,133 @@ def cmd_setslot():
     sys.exit("no confirmation - check 'kobra slots'")
 
 
+# Drying presets as the slicer GUI sets them: (C, hours). The box has one
+# setpoint for all four slots and tops out at 55 C, so the presets for ABS,
+# ASA, PA and PC are what the box can do, not what the material wants (ABS is
+# usually dried at 65-70 C, PA/PC at 70-80 C): a longer, gentler cycle.
+DRY_PRESETS = {
+    "pla": (45, 4), "pla+": (45, 4),
+    "petg": (50, 4),
+    "tpu": (55, 4),
+    "abs": (55, 8), "asa": (55, 8),
+    "pa": (55, 12), "pc": (55, 12),
+}
+
+
+def _slot_limit(mat):
+    """Preset temperature for a material string as the ACE reports it
+    ('PLA +', 'PETG', ...), or None if it matches no preset."""
+    key = mat.upper().replace(" ", "")
+    best = None
+    for name in DRY_PRESETS:
+        if key.startswith(name.upper()) and (best is None or len(name) > len(best)):
+            best = name
+    return DRY_PRESETS[best][0] if best else None
+
+
+def _dry_reply(s, timeout=12):
+    """Wait for the multiColorBox reply to a setDry request."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = read(s, 5)
+        if r and r[0].startswith("multiColorBox") and r[1] \
+                and r[1].get("action") == "setDry":
+            return r[1]
+    return None
+
+
+def _loaded_slots(s):
+    """[(slot 1-4, material)] as the ACE reports them, or [] if no reply."""
+    send(s, "multiColorBox", "getInfo")
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        r = read(s, 5)
+        if r and r[0].startswith("multiColorBox") and r[1] \
+                and r[1].get("action") == "getInfo":
+            return [(sl["index"] + 1, sl["type"])
+                    for sl in r[1]["data"]["multi_color_box"][0]["slots"]]
+    return []
+
+
+def cmd_dry():
+    """kobra dry [<material> [h] | <35-55 C> <2-24 h> | off] - dry the ACE box.
+
+    Without arguments: show what the box is doing. `kobra dry petg` starts the
+    GUI preset for that material, `kobra dry abs 6` the same temperature for
+    another time, `kobra dry 50 6` a free temperature and time. `kobra dry
+    off` stops it. Limits are the GUI's own: 35-55 C, 2-24 h.
+
+    presets (C / h):  pla, pla+ 45/4   petg 50/4   tpu 55/4
+                      abs, asa 55/8    pa, pc 55/12
+
+    The box has ONE setpoint for all four slots. If a loaded slot's material
+    wants less than you asked for, this warns and still goes ahead - the ACE
+    cannot tell an empty slot, and you may have taken that spool out. PLA
+    softens from about 55 C, so leave PLA out of a 50-55 C run.
+
+    The box tops out at 55 C: the abs/asa and pa/pc presets are what it CAN do
+    (ABS is usually dried at 65-70 C, PA/PC at 70-80 C), so expect a partial
+    dry, not a full one.
+
+    Underneath: multiColorBox / setDry (captured from the GUI 2026-10-05),
+    data {"multi_color_box":[{"id":0,"drying_status":{"status":1,
+    "target_temp":C,"duration":MINUTES}}]}. Stopping sends status 0 alone.
+    """
+    args = sys.argv[2:]
+    if not args:
+        cmd_slots()
+        return
+    if args[0] == "off":
+        status = {"status": 0}
+        label = "drying off"
+    else:
+        name = args[0].lower()
+        try:
+            if name in DRY_PRESETS:
+                if len(args) > 2:
+                    raise ValueError
+                temp, hours = DRY_PRESETS[name]
+                if len(args) == 2:
+                    hours = float(args[1].rstrip("hH"))
+            elif name.isalpha() or name.endswith("+"):
+                sys.exit("no preset '%s' (known: %s)"
+                         % (args[0], ", ".join(sorted(DRY_PRESETS))))
+            else:
+                if len(args) != 2:
+                    raise ValueError
+                temp = int(args[0])
+                hours = float(args[1].rstrip("hH"))
+        except ValueError:
+            sys.exit("usage: kobra dry [<material> [h] | <35-55 C> <2-24 h> | off]")
+        if not 35 <= temp <= 55:
+            sys.exit("temperature must be 35-55 C")
+        if not 2 <= hours <= 24:
+            sys.exit("time must be 2-24 h")
+        status = {"status": 1, "target_temp": temp,
+                  "duration": int(round(hours * 60))}
+        label = "drying %d C for %g h" % (temp, hours)
+
+    s = connect()
+    if status["status"]:
+        for slot, mat in _loaded_slots(s):
+            lim = _slot_limit(mat)
+            if lim is not None and status["target_temp"] > lim:
+                print("WARNING: slot %d holds %s, which wants %d C at most - "
+                      "this run is %d C" % (slot, mat, lim, status["target_temp"]),
+                      file=sys.stderr)
+    send(s, "multiColorBox", "setDry",
+         data={"multi_color_box": [{"id": 0, "drying_status": status}]})
+    rep = _dry_reply(s)
+    if rep is None:
+        sys.exit("no confirmation - check 'kobra slots'")
+    if rep.get("code") != 200:
+        sys.exit("refused: %s %s" % (rep.get("code"), rep.get("msg")))
+    got = rep["data"]["multi_color_box"][0].get("drying_status", {})
+    if bool(got.get("status")) != bool(status["status"]):
+        sys.exit("printer did not take it: %s" % got)
+    print("%s (box reports %s)" % (label, got))
+
+
 AXIS_NO = {"x": 1, "y": 2, "z": 3}
 
 
@@ -1229,9 +1441,9 @@ def cmd_help():
         ("running a job",   ["pause", "resume", "stop"]),
         ("camera",          ["camera", "snapshot", "stream"]),
         ("head and nozzle", ["home", "move", "service", "cooldown", "release"]),
-        ("filament",        ["setslot"]),
+        ("filament",        ["setslot", "dry"]),
         ("fans",            ["fan"]),
-        ("low level",       ["raw", "help"]),
+        ("low level",       ["raw", "mqtt", "help"]),
     ]
     for titel, namen in gruppen:
         print("%s:" % titel)
@@ -1260,6 +1472,7 @@ dependency is its own program - each one answers --help:
   kobra-print     upload a sliced file and start it
   kobra-profiles  compare and move settings between the GUI and the CLI
   kobra-watch.py  watch a running print and mail when something is off
+  kobra-monitor.py  watch a running print and exit at the first event
   kobra-mail-shots  mail chamber snapshots, ad hoc or from another script
   kobra-dimcal    dimensional calibration: print rings, measure, get the rule
   kobra-logger    the systemd --user service that feeds status and log
@@ -1270,13 +1483,13 @@ ausfuehrlich: wiki:SkillKobra""")
 
 
 cmds = {"status": cmd_status, "watch": cmd_watch,
-        "slots": cmd_slots, "raw": cmd_raw,
+        "slots": cmd_slots, "raw": cmd_raw, "mqtt": cmd_mqtt,
         "camera": cmd_camera, "snapshot": cmd_snapshot,
         "stream": cmd_stream, "speed": cmd_speed,
         "pause": cmd_pause, "resume": cmd_resume,
         "stop": cmd_stop, "cancel": cmd_stop,
         "why": cmd_why, "log": cmd_log, "last-error": cmd_lasterror,
-        "setslot": cmd_setslot, "fan": cmd_fan,
+        "setslot": cmd_setslot, "dry": cmd_dry, "fan": cmd_fan,
         "move": cmd_move, "home": cmd_home,
         "service": cmd_service, "cooldown": cmd_cooldown,
         "release": cmd_release,

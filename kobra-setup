@@ -5,7 +5,11 @@ Creates, all mode 600 where secret:
     ~/.config/kobra/conn.json            ip, deviceId, modeId, username, password
     ~/.config/kobra/client.crt|.key      per-device mTLS certificate + key
     ~/.config/kobra/client-combined.pem  both in one file, for the socat bridge
-    ~/.config/mosquitto_sub|_pub         defaults so no -u/-P on the command line
+
+No longer writes ~/.config/mosquitto_sub|_pub: those are defaults for every
+mosquitto call, so they sent plain 'mosquitto_sub' to the printer instead of
+the house broker. Old ones written by this script are moved into
+~/.config/kobra/. For the mosquitto CLI use 'kobra mqtt sub|pub'.
 
 Re-run after a firmware update if authentication starts failing.
 Requires: the slicer has been run once and paired with the printer over LAN.
@@ -121,16 +125,23 @@ def main():
     write(os.path.join(CFG, "client-combined.pem"),
           m["devicecrt"].rstrip("\n") + "\n" + m["devicepk"], secret=True)
 
-    # defaults for the mosquitto CLI, so credentials never hit the command line
+    # Older versions wrote mosquitto CLI defaults pointing at the bridge. They
+    # apply to every mosquitto_sub/_pub call, so they hijacked the house
+    # broker; move ours out of the way (only files carrying our marker).
     for name in ("mosquitto_sub", "mosquitto_pub"):
-        write(os.path.expanduser("~/.config/" + name),
-              "# Kobra S1 via the kobra-bridge service - see wiki KobraLanControl\n"
-              "-h 127.0.0.1\n-p 1883\n"
-              "-u %s\n-P %s\n" % (m["username"], m["password"]),
-              secret=True)
+        old = os.path.expanduser("~/.config/" + name)
+        try:
+            with open(old) as f:
+                ours = "Kobra S1 via the kobra-bridge service" in f.read()
+        except OSError:
+            continue
+        if ours:
+            os.replace(old, os.path.join(CFG, "old-" + name))
+            print("  moved   %s -> %s/old-%s" % (old, CFG, name))
 
     print("\ndone. Next:")
-    print("  systemctl --user enable --now kobra-bridge   # if not running")
+    print("  kobra mqtt sub -t '{PUB}#' -v   # mosquitto CLI, bridge started as needed")
+    print("  systemctl --user enable --now kobra-bridge   # optional: steady bridge on 127.0.0.1:1884")
     print("  kobra status")
 
 
