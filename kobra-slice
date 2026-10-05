@@ -188,6 +188,36 @@ def set_nozzle_temp(d, temp, first_layer_only=False):
                 d[k] = [t]
 
 
+def apply_filament_cooling(d, args):
+    """Schichtzeit und Luefter - Schluessel des FILAMENTprofils.
+
+    Sie stehen in Orca im Filament-, nicht im Prozessprofil: im
+    Prozessprofil geschrieben ignoriert der Slicer sie wortlos. Am
+    14.09.2026 gemessen, indem dieselben Werte einmal hier und einmal dort
+    gesetzt und im fertigen Gcode zurueckgelesen wurden - dort kamen
+    unveraendert 20 mm/s und 100/50 Prozent an, hier der gesetzte Wert.
+
+    Der Grund, warum das ueberhaupt auffiel: das Profil will jede Schicht
+    mindestens slow_down_layer_time langsam fahren (8 s bei PLA) und
+    erreicht das ueber slow_down_min_speed. Steht der auf 20 mm/s, ist die
+    Extrusion schon am Anschlag, bevor 8 s zusammenkommen; die Schichtzeit
+    bricht ein, der Toolpath zerfaellt in Gap-Fill-Bahnen von 0.1 mm, und
+    die letzten Schichten kommen poroes heraus. Am propeller_230 gemessen:
+    1.72 s in Schicht 118 gegen 8 s Soll.
+
+    Luefter: die Namen laufen der Erwartung zuwider. LANGE Schichten fahren
+    fan_min_speed, KURZE fan_max_speed - ein fan_max unter fan_min dreht die
+    Kuehlung also genau dort herunter, wo die Schichtzeit einbricht.
+    """
+    if args.slow_down_min_speed is not None:
+        d["slow_down_min_speed"] = str(args.slow_down_min_speed)
+    if args.fan_min_speed is not None:
+        d["fan_min_speed"] = str(args.fan_min_speed)
+    if args.fan_max_speed is not None:
+        d["fan_max_speed"] = str(args.fan_max_speed)
+    return d
+
+
 PLATE_TEMP_KEY = {
     "Textured PEI Plate": "textured_plate_temp",
     "Textured Cool Plate": "textured_cool_plate_temp",
@@ -378,6 +408,39 @@ def build_process(args, workdir):
         # viele Schleifen wie hineinpassen, ein hoher Wert macht den
         # Querschnitt also voll, statt ihn zu ueberfuellen.
         d["wall_loops"] = str(args.walls)
+
+    # Gap-Fill sind die winzigen Restflaechen zwischen Perimeter und Infill.
+    # Der Slicer fuellt sie mit Bahnen bis hinunter zu 0.097 mm - mit einer
+    # 0.4-mm-Duese ist das keine Bahn mehr, sondern eine Luecke mit Kruemeln.
+    #
+    # Der Wert ist eine Schwelle, KEIN Schalter, und das war die Falle: hier
+    # stand bis zum 14.09.2026 eine 1, und die ist von 0 praktisch nicht zu
+    # unterscheiden. Am selben STL (propeller_180) mit sonst identischen
+    # Einstellungen gemessen, Gap infill in g / Zahl der Extrusionsbahnen:
+    #
+    #     0    4.09 g / 28420     1 %=0.047 mm  (schmalste Bahn 0.020 mm)
+    #     1    4.09 g / 27818     1 %=0.047 mm
+    #     50   3.76 g / 20776     1 %=0.070 mm
+    #     100  3.75 g / 20511     1 %=0.190 mm
+    #
+    # Die 100 wirft also die duennsten Bahnen weg (95.8 -> 99.9 Prozent aller
+    # Gap-Fill-Bahnen liegen danach bei 0.19 mm), aber sie schafft den
+    # Gap-Fill nicht ab: 3.75 g bleiben stehen, weil 0.19 mm offenbar die
+    # Sorte ist, die dieser Schluessel grundsaetzlich nicht anfasst. Wer die
+    # Bahnen ganz loswerden will, braucht etwas anderes.
+    if args.filter_gap_fill is not None:
+        d["filter_out_gap_fill"] = "%g" % args.filter_gap_fill
+    # Flaechen unterhalb dieser Groesse bekommen Vollmaterial statt
+    # Stuetzfuellung. Sonst steht in einem duennen Zapfenkern von 17 mm2
+    # ein 15-Prozent-Gitter, das nichts traegt.
+    if args.min_sparse_infill_area is not None:
+        d["minimum_sparse_infill_area"] = str(args.min_sparse_infill_area)
+
+    # Was hier NICHT steht: slow_down_min_speed und die beiden Luefterwerte.
+    # Sie gehoeren zum FILAMENTprofil; im Prozessprofil ignoriert der Slicer
+    # sie stillschweigend (am 14.09.2026 nachgemessen: geschrieben, nicht
+    # uebernommen). Sie werden deshalb in apply_filament_cooling gesetzt.
+
     d["skirt_loops"] = str(args.skirt)
     # Without this the slicer falls back to "Engineering Plate", whose
     # eng_plate_temp is 0 - the bed never heats and the part detaches
@@ -778,6 +841,11 @@ def gcode_info(path):
         "support_angle": "support_pat_angle",
         "skirt_loops": "skirt_loops",
         "wall_loops": "wall_loops",
+        "slow_down_min_speed": "slow_down_min",
+        "fan_max_speed": "fan_max",
+        "fan_min_speed": "fan_min",
+        "filter_out_gap_fill": "filter_gap_fill",
+        "minimum_sparse_infill_area": "min_sparse_area",
         "outer_wall_speed": "outer_wall_speed",
         "nozzle_temperature": "nozzle_temp",
         "hot_plate_temp": "bed_temp",
@@ -836,6 +904,42 @@ def main():
                          "and shows on the outside; raise this until the loops "
                          "fill the section and no infill is left. A 2.5 mm band "
                          "at 0.42 mm line width needs 3 per side.")
+    ap.add_argument("--slow-down-min-speed", type=float, default=None,
+                    metavar="MM/S", dest="slow_down_min_speed",
+                    help="Geschwindigkeitsboden, bis zu dem der Slicer eine "
+                         "Schicht strecken darf, um slow_down_layer_time zu "
+                         "erreichen (Profil: 20). Steht er zu hoch, ist die "
+                         "Extrusion am Anschlag, bevor die Zeit zusammenkommt, "
+                         "und die Schichtzeit bricht ein. 5 gibt den Spielraum "
+                         "zurueck")
+    ap.add_argument("--fan-min-speed", type=int, default=None, metavar="P",
+                    dest="fan_min_speed",
+                    help="Lueftergeschwindigkeit fuer LANGE Schichten (Profil "
+                         "PLA: 100). Gegenlaeufig zum Namen: die kurzen "
+                         "Schichten fahren --fan-max-speed")
+    ap.add_argument("--fan-max-speed", type=int, default=None, metavar="P",
+                    dest="fan_max_speed",
+                    help="Lueftergeschwindigkeit fuer KURZE Schichten (Profil "
+                         "PLA: 100, PETG: 90). Steht sie unter --fan-min-speed, "
+                         "wird genau dort weniger gekuehlt, wo die Schichtzeit "
+                         "einbricht")
+    ap.add_argument("--filter-gap-fill", type=float, nargs="?", const=100.0,
+                    metavar="PROZENT", dest="filter_gap_fill",
+                    help="Gap-Fill-Bahnen unterhalb dieser Breitenschwelle "
+                         "verwerfen statt drucken (Profil: 0, sie werden also "
+                         "gedruckt). Sie entstehen aus winzigen Restflaechen "
+                         "und werden bis 0.097 mm schmal - mit einer "
+                         "0.4-mm-Duese nicht druckbar, sondern nur eine "
+                         "Luecke mit Kruemeln. Ohne Zahl gilt 100. ACHTUNG: "
+                         "kleine Zahlen wirken kaum, der Wert 1 warf am "
+                         "14.09.2026 nur 2 Prozent der Bahnen weg (siehe die "
+                         "Messung am Filter unten)")
+    ap.add_argument("--min-sparse-infill-area", type=float, default=None,
+                    metavar="MM2", dest="min_sparse_infill_area",
+                    help="Querschnitte unterhalb dieser Flaeche werden voll "
+                         "gedruckt statt mit Stuetzfuellung (Profil: 15). Ein "
+                         "Zapfenkern von 17 mm2 bekommt sonst 15 Prozent "
+                         "Infill in einen Kern von wenigen Millimetern")
     ap.add_argument("--temp", type=int, default=None, metavar="C",
                     help="nozzle temperature in C for the whole print, first "
                          "layer included (default: whatever the filament "
@@ -1049,6 +1153,7 @@ def main():
         base_proc, proc, capped = build_process(args, workdir)
         fil_src = find_profile("filament", args.filament)
         fil_d = resolve_profile(fil_src, "filament")
+        apply_filament_cooling(fil_d, args)
         if args.temp is not None:
             set_nozzle_temp(fil_d, args.temp)
         if args.start_temp is not None:
@@ -1286,6 +1391,35 @@ def main():
             print("  walls      %s per side%s"
                   % (info.get("wall_loops", "?"),
                      "" if info["walls"] is None else " (set by --walls)"))
+            # Kuehlung und Schichtzeit - wie --temp gegen den fertigen Gcode
+            # geprueft, nicht gegen den Wunsch. Ein umbenannter Profilschluessel
+            # nach einem Slicer-Update zeigt sonst den gewuenschten Wert neben
+            # der Behauptung, er sei uebernommen worden.
+            for opt, key, label, unit in (
+                    ("slow_down_min_speed", "slow_down_min", "slow-down", "mm/s"),
+                    ("fan_min_speed", "fan_min", "fan min  ", "%"),
+                    ("fan_max_speed", "fan_max", "fan max  ", "%"),
+                    ("min_sparse_infill_area", "min_sparse_area",
+                     "solid ab ", "mm2")):
+                want = getattr(args, opt)
+                if want is None:
+                    continue
+                got = info.get(key)
+                applied = (got is not None and abs(float(got) - want) < 1e-6)
+                print("  %s  %s %s%s"
+                      % (label, got if got is not None else "?",
+                         unit,
+                         "" if applied
+                         else "  <- --%s %g NICHT uebernommen"
+                              % (opt.replace("_", "-"), want)))
+            if args.filter_gap_fill is not None:
+                want = "%g" % args.filter_gap_fill
+                got = info.get("filter_gap_fill")
+                print("  gap fill   %s %% unter der Bahnbreite%s"
+                      % (got if got is not None else "?",
+                         "" if got == want
+                         else "  <- --filter-gap-fill %s NICHT uebernommen"
+                              % want))
             print("  temps      nozzle %s  bed %s%s"
                   % (info.get("nozzle_temp", "?"), info.get("bed_temp", "?"),
                      "" if info["temp"] is None
