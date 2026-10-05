@@ -64,6 +64,9 @@ duplicated from `kobra` rather than imported: these are standalone scripts in
 `~/bin`, not a package, and a shared module would make every one of them
 depend on an install step.
 
+Working on the tools themselves (where new code goes, deploying, finding new printer commands by tracing the GUI,
+protocol quirks): see [AGENTS.md](AGENTS.md).
+
 ## Install
 
 ```bash
