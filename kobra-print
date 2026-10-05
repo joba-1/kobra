@@ -275,6 +275,71 @@ START_SPEED_RE = re.compile(r"^; kobra-slice: start-speed ([\d.]+) mm/s "
                             r"for layers 1-(\d+)")
 
 
+def tool_change_conflicts(path):
+    """Tool changes between filaments whose nozzle temperature ranges do not overlap.
+
+    Reads the gcode's own config block (nozzle_temperature_range_low/high and
+    filament_settings_id, one entry per slot) and every tool change `Tn` in
+    the order the printer will make them. A change a -> b is a conflict when
+    max(low) >= min(high), i.e. there is no temperature at which both
+    filaments are inside their range (merely touching at one degree counts as
+    no overlap). The firmware swaps the filament first and the slicer then
+    sets the new temperature, so the old filament is still in the nozzle
+    while it drops or climbs to a temperature it was never meant for.
+    Measured: PETG (250-265 C) followed by PLA+ (190-240 C) clogged the
+    nozzle at the first change.
+
+    Returns (conflicts, note). Each conflict is (a, b, name_a, name_b,
+    (low_a, high_a), (low_b, high_b)) with 1-based slot numbers. `note` says
+    why nothing could be checked (older gcode without the keys).
+    """
+    text = open(path, "rb").read().decode("latin-1")
+
+    def vec(key):
+        m = re.search(r"^; %s = ([^\r\n]*)" % key, text, re.M)
+        if not m:
+            return None
+        try:
+            return [float(x) for x in m.group(1).split(",")]
+        except ValueError:
+            return None
+
+    lo, hi = vec("nozzle_temperature_range_low"), vec("nozzle_temperature_range_high")
+    tools = [int(n) for n in re.findall(r"^T(\d+)\b", text, re.M)]
+    if len({*tools}) < 2:
+        return [], None
+    if not lo or not hi:
+        return [], "no nozzle_temperature_range_low/high in the gcode - tool changes not checked"
+    m = re.search(r"^; filament_settings_id = (.*)$", text, re.M)
+    names = [s.strip('"') for s in m.group(1).split(";")] if m else []
+    conflicts, seen = [], set()
+    for a, b in zip(tools, tools[1:]):
+        if a == b or (a, b) in seen or max(a, b) >= min(len(lo), len(hi)):
+            continue
+        seen.add((a, b))
+        if max(lo[a], lo[b]) >= min(hi[a], hi[b]):
+            nm = lambda i: names[i] if i < len(names) else "slot %d" % (i + 1)
+            conflicts.append((a + 1, b + 1, nm(a), nm(b),
+                              (lo[a], hi[a]), (lo[b], hi[b])))
+    return conflicts, None
+
+
+def report_temp_conflicts(conflicts):
+    print("\n" + "!" * 72, file=sys.stderr)
+    print("  Filamentwechsel ohne gemeinsamen Temperaturbereich:", file=sys.stderr)
+    for a, b, na, nb, ra, rb in conflicts:
+        print("    slot %d -> slot %d:  %g-%g C  ->  %g-%g C"
+              % (a, b, ra[0], ra[1], rb[0], rb[1]), file=sys.stderr)
+        print("      %s" % na.split(" - ")[-1], file=sys.stderr)
+        print("      %s" % nb.split(" - ")[-1], file=sys.stderr)
+    print("  Beim Wechsel steckt noch das alte Filament in der Duese, waehrend sie auf",
+          file=sys.stderr)
+    print("  eine Temperatur faehrt, fuer die es nicht gemacht ist - das hat die Duese",
+          file=sys.stderr)
+    print("  schon einmal verstopft (PETG -> PLA+, Fehler 11518).", file=sys.stderr)
+    print("!" * 72 + "\n", file=sys.stderr)
+
+
 def start_speed_stamp(path):
     """(speed, layers) if the gcode was sliced with a start-layer throttle.
 
@@ -360,11 +425,40 @@ def main():
                          "the extension; this only bites explicit --name)")
     ap.add_argument("--no-start", action="store_true",
                     help="upload only, do not start printing")
+    ap.add_argument("--check", action="store_true",
+                    help="only check the file (filament changes between "
+                         "temperature ranges that do not overlap); no upload. "
+                         "Exit status 1 on a conflict")
+    ap.add_argument("--allow-temp-mismatch", action="store_true",
+                    help="print even though a filament change goes between "
+                         "temperature ranges that do not overlap. Both "
+                         "directions are dangerous: hot to cold leaves the "
+                         "old filament too stiff to move, cold to hot cooks "
+                         "the new one in the hotend")
     args = ap.parse_args()
 
     path = os.path.abspath(os.path.expanduser(args.gcode))
     if not os.path.exists(path):
         die("no such file: " + path)
+
+    conflicts, note = tool_change_conflicts(path)
+    if note:
+        print("kobra-print: " + note, file=sys.stderr)
+    if conflicts:
+        report_temp_conflicts(conflicts)
+        if not args.allow_temp_mismatch:
+            die("refusing: filament change without a common temperature "
+                "range. Re-slice with the same material family, or override "
+                "with --allow-temp-mismatch")
+        print("kobra-print: --allow-temp-mismatch given, going on anyway",
+              file=sys.stderr)
+        if args.check:
+            return
+    elif args.check:
+        print("tool changes ok (every change has an overlapping temperature range)")
+        return
+    if args.check:
+        return
 
     check_speed_mode(path)
 

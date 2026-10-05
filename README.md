@@ -180,6 +180,10 @@ library will do. Without it the tools still run; they only log that a mail faile
   printer; an invented type is not a harmless no-op, so only use names the tools
   already know.
 * Never push the print head by hand; use `kobra release` first.
+* **No filament changes between materials whose nozzle temperature ranges do not
+  overlap** (PETG and PLA, for example). `kobra-slice` and `kobra-print` refuse such a
+  job; `--allow-temp-mismatch` overrides it (on both). The old filament is still in the
+  nozzle during the change, and a change from hot to cold or cold to hot has clogged it.
 * The printer answers only when asked, and the reason for a fault is pushed, never
   queryable. If you want to know why a print stopped, run `kobra last-error` first - it
   reads what the logger heard; `kobra why` only catches a reason that is broadcast

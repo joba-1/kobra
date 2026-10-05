@@ -156,6 +156,27 @@ Stopping sends `{"status":0}` alone. The printer answers on `multiColorBox/repor
 state changes. **`duration` and `remain_time` are both in minutes** (120 and 120 right after a 2 h start). `kobra dry`
 treats the reply as the verdict and exits non-zero if the box does not report the state that was asked for.
 
+## Multi-material jobs
+
+The firmware swaps the filament when it reads `Tn`; the slicer's gcode sets the new temperature right after it with
+a plain `M104` (no wait) and then wipes on the prime tower. The old filament is therefore still in the nozzle while
+the temperature changes.
+
+**Do not change between filaments whose nozzle temperature ranges do not overlap.** Observed: a four-colour plate
+with three PETG (265 C) and one PLA+ (235 C) printed the first two PETG colours and clogged (`11518 Filament is
+stuck`) at the change to PLA+; the nozzle stayed blocked, and a following three-PETG plate stopped at its first
+extrusion. The likely mechanism is that the nozzle cools before the PETG is out, and 235 C cannot move PETG through
+a hardened nozzle that needs 265 C; the opposite direction (PLA into a nozzle heated for PETG) is expected to cook the
+new filament in the hotend. This is the maintainer's reading of the evidence, not a measurement.
+`kobra-print` therefore reads `nozzle_temperature_range_low/high` from the gcode's own config block and checks every
+real tool change in order; two ranges that do not overlap in more than a point are refused unless
+`--allow-temp-mismatch` is given. `kobra-slice` runs the same check (`kobra-print --check`) on its result. The ranges
+are the profiles' (PETG 240-280 / 250-265 / 250-280, PLA+ 190-240 on the test machine).
+
+The flush volume is a second knob: `kobra-3mf` sets `flush_multiplier` from the GUI's setting (0.3), which keeps a
+four-colour plate from using more than half its filament on the tower; whether that is enough purge between different
+materials is untested.
+
 ## The logger and the status cache
 
 `kobra-logger` also keeps a **last-seen cache** (`~/.config/kobra/last_seen.json`, one entry per MQTT topic,

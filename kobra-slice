@@ -963,6 +963,11 @@ def main():
                          "Wischturm an und wechselt im Druck das Material.")
     ap.add_argument("--brim", action="store_true", default=None,
                     help="Rand erzwingen (sonst gilt der Profilwert)")
+    ap.add_argument("--allow-temp-mismatch", action="store_true",
+                    help="do not fail when a multi-material job changes "
+                         "between filaments whose nozzle temperature ranges "
+                         "do not overlap (kobra-print refuses such a file "
+                         "unless it gets the same flag)")
     ap.add_argument("--no-brim", dest="brim", action="store_false",
                     help="Rand unterdruecken, auch wenn das Profil einen hat")
     ap.add_argument("--support", nargs="?", const="plate", default=None,
@@ -1489,6 +1494,16 @@ def main():
             if info["purge_z_shifted"]:
                 print("  purge line:       %d Z moves raised by %s mm"
                       % (info["purge_z_shifted"], info["z_offset"]))
+        # Filamentwechsel zwischen getrennten Temperaturbereichen: die Pruefung
+        # steckt in kobra-print (dort geht jede Datei durch, auch die aus der
+        # GUI) und wird hier nur aufgerufen, nicht kopiert.
+        if not args.allow_temp_mismatch and shutil.which("kobra-print"):
+            chk = subprocess.run(["kobra-print", "--check", out],
+                                 capture_output=True, text=True)
+            if chk.returncode != 0:
+                sys.stderr.write(chk.stderr)
+                die("%s stays on disk, but kobra-print will not print it; "
+                    "--allow-temp-mismatch overrides (here and there)" % out)
     finally:
         if os.environ.get("KOBRA_KEEP_WORKDIR"):
             sys.stderr.write("workdir behalten: %s\n" % workdir)
