@@ -219,3 +219,8 @@ non-zero when the printer does not report it.
   so far (upload fields, firmware typos, status codes).
 * `kobra help`, `<tool> --help` - the command reference, generated from the code.
 * `kobra-selftest checklist` - what to try by hand after a firmware or slicer update.
+
+## License
+
+Copyright (C) 2026 Joachim Banzhaf. Released under the
+[GNU General Public License, version 3](LICENSE).
