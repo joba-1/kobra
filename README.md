@@ -1,145 +1,221 @@
 # kobra
 
-Command-line control for an **Anycubic Kobra S1** over the LAN — no slicer GUI,
-no Anycubic cloud account. Headless slicing, upload and start, live status,
-chamber camera, and an unattended-print watchdog that mails when something
-goes wrong.
+Command-line tools for the **Anycubic Kobra S1**: slice, upload, start, watch and
+look at your printer from a terminal, over your own network. No slicer GUI in the
+loop and no Anycubic cloud account needed once it is set up.
 
-Everything talks to the printer's own MQTT broker over mTLS, using credentials
-extracted from the slicer's config by `kobra-setup`. No credentials live in
-this repository.
+```console
+$ kobra status
+printer: busy   nozzle 265/265 C   bed 85/85 C
+  job:   housing.gcode
+  state: printing   layer 41/125   33%   remain 2h07m
+$ kobra slots
+box 0  temp 25C  humidity 0
+  slot 1: PETG   rgb(174, 188, 206)    (use --slot 1)
+  slot 2: PETG   rgb(26, 26, 26)       (use --slot 2)
+  ...
+$ kobra snapshot            # one picture from the chamber camera
+```
 
-## Tools
+What you get:
 
-| File | Purpose |
+* **Status and control** - state, temperatures, layer and ETA, pause / resume / stop,
+  fans, speed mode, homing and moving the head, filament slots of the multi-colour
+  box (ACE), filament drying, chamber camera snapshots and stream.
+* **Headless slicing** - `kobra-slice` drives AnycubicSlicerNext from the command
+  line (it has no per-setting flags, so the tool patches a copy of your profiles) and
+  reads the result back out of the gcode to confirm that every setting took.
+* **Print start over the LAN** - `kobra-print` uploads a gcode file and starts it,
+  including multi-material jobs.
+* **Unattended prints** - a watchdog mails you when a print stalls, pauses or fails,
+  with a picture of the plate, and a logger that records every fault the printer
+  announces (fault reasons are pushed, not queryable, so something has to be listening).
+* **Calibration helpers** - dimensional calibration rings per material, and a
+  self-test that records what the printer answers so you can check it again after a
+  firmware or slicer update.
+
+> **Unofficial.** This project is not affiliated with or endorsed by Anycubic. The
+> printer's protocol is not documented; it was worked out by watching the printer
+> and the slicer talk to each other. It was developed on a Kobra S1 with an ACE
+> multi-colour box, **printer firmware 2.7.2.7** and **AnycubicSlicerNext 1.3.7.3** on
+> Linux. Other firmware versions, other Kobra models or other slicer versions may
+> behave differently. A firmware update can break any of it: run
+> `kobra-selftest record` before you update and `kobra-selftest check` afterwards.
+> You use the tools at your own risk; a print start moves hot parts.
+
+## What you need
+
+The tools are plain Python 3 and shell scripts - no `pip install`. Which extra
+programs you need depends on what you want to do:
+
+| You want to | You need |
 |---|---|
-| `kobra` | status, watch, slots, camera, snapshot, stream, speed, pause/resume/stop, move/home/service, log, why, raw |
-| `kobra-slice` | STL or 3mf → gcode via AnycubicSlicerNext, driven by profile patching |
-| `kobra-3mf` | build a multi-material 3mf from several STLs, one filament slot each |
-| `kobra-print` | upload + start, slot mapping, bed-mesh decision, timelapse |
-| `kobra-profiles` | compare and move settings between the slicer GUI and the CLI |
-| `kobra-setup` | extract the mTLS credentials from the slicer config (run once) |
-| `kobra-logger` | systemd user service: subscribe 24/7, log every state change and fault |
-| `kobra-watch.py` | watch one print start to finish, mail on fault/pause/stall |
-| `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or on behalf of another script |
-| `kobra-dimcal` | dimensional calibration for a material: print rings, measure, get the rule |
-| `kobra-selftest` | record what the printer answers today, check it again after a firmware or slicer update (read-only) |
-| `dimcal.scad` | the ring model `kobra-dimcal` renders |
-| `systemd/` | user units for `kobra-bridge` and `kobra-logger` |
-
-Every one of them answers `--help`. `kobra help` lists its own subcommands and
-the other tools.
-
-## Architecture
-
-`kobra` is the wire to the printer and nothing else: MQTT over mTLS, one
-subcommand per request, no other dependency. Everything that needs something
-else — the slicer, OpenSCAD, a mail transport, a long wait — is a separate
-program next to it, not a subcommand.
-
-That is the whole rule, and it is why the tools are split the way they are:
-
-* **A different dependency means a different program.** `kobra-slice` and
-  `kobra-3mf` need AnycubicSlicerNext installed, `kobra-dimcal` needs OpenSCAD,
-  `kobra-mail-shots` needs a working `send-mail.py`. Folding any of them into
-  `kobra` would mean `kobra status` fails on a machine that only wants to look
-  at the printer.
-* **A different lifetime means a different program.** `kobra` answers and
-  exits. `kobra-logger` runs forever as a service, `kobra-watch.py` runs for
-  the length of a print, `kobra-mail-shots` for the length of a snapshot
-  series. Mixing the two lifetimes in one entry point is how a status query
-  ends up blocking for an hour.
-* **Everything else belongs inside `kobra`.** `kobra speed --window` slows a
-  range of layers down; it used to be `kobra-speed-window.sh`, which had to
-  pick its own status output apart with `sed` to learn the layer number.
-  Anything that only needs the MQTT connection goes in, and the shared
-  helpers — the status cache, the speed-mode names — are then there for it.
-* **Scripts call each other by name, not by copy.** `kobra-watch.py` shells out
-  to `kobra-mail-shots` instead of taking its own snapshots, and
-  `kobra-print` shells out to `kobra speed` instead of opening a second MQTT
-  connection. A second implementation of the same query is a second thing to
-  keep correct.
-
-The one deliberate exception is the connection code in `kobra-logger`, which is
-duplicated from `kobra` rather than imported: these are standalone scripts in
-`~/bin`, not a package, and a shared module would make every one of them
-depend on an install step.
-
-Working on the tools themselves (where new code goes, deploying, finding new printer commands by tracing the GUI,
-protocol quirks): see [AGENTS.md](AGENTS.md).
+| anything at all | Linux, Python 3, the printer on your LAN, and the printer **paired once with AnycubicSlicerNext over the LAN** (that is where the credentials come from) |
+| `kobra status`, `slots`, `pause`, `move`, `dry`, ... | nothing else |
+| `kobra snapshot`, `kobra stream` | `ffmpeg` |
+| `kobra mqtt sub\|pub` (talk to the printer with the mosquitto tools) | `mosquitto-clients`, and `socat` unless the bridge service runs |
+| `kobra-print` | `curl` |
+| `kobra-slice`, `kobra-3mf` | AnycubicSlicerNext installed, started once, with your printer's profiles; optionally a [distrobox](https://distrobox.it) if the slicer lives in a container; `numpy` for `kobra-slice --center` |
+| `kobra-dimcal` | OpenSCAD |
+| the logger and bridge services | systemd (user services) |
+| mails (`kobra-watch.py`, `kobra-mail-shots`) | a small mail script of your own, see *Mail* below |
 
 ## Install
 
 ```bash
-cp kobra kobra-* ~/bin/ && chmod +x ~/bin/kobra*
-cp systemd/*.service ~/.config/systemd/user/
-kobra-setup
-systemctl --user enable --now kobra-logger
+git clone https://github.com/joba-1/kobra.git
+cd kobra
+mkdir -p ~/bin ~/.config/systemd/user          # ~/bin must be on your PATH
+install -m 755 kobra kobra-* ~/bin/
+cp dimcal.scad ~/bin/                          # kobra-dimcal looks for it next to itself
+kobra-setup                                    # once: credentials from the slicer's config
+kobra status                                   # does the printer answer?
 ```
 
-## Typical run
+`kobra-setup` reads the slicer's configuration (`~/.config/AnycubicSlicerNext/`),
+unpacks the printer's address, login and client certificate and writes them to
+`~/.config/kobra/` with mode 600. Nothing secret is stored in this repository. Run it
+again if authentication starts failing, for example after a firmware update.
+
+Optional services (user units, no root needed):
 
 ```bash
-kobra slots                                    # what is loaded?
-kobra-slice model.stl -o /tmp/job.gcode --filament "PETG" --layer 0.2
-kobra snapshot                                 # plate clear?
-kobra-print /tmp/job.gcode --slot 2
-kobra status                                   # state, temps, layer, ETA
+# the logger: keeps listening and records faults in ~/.config/kobra/events.jsonl
+cp systemd/kobra-logger.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now kobra-logger
+
+# a steady plain-MQTT bridge on 127.0.0.1:1884, only for the mosquitto tools.
+# Edit the printer's address in the unit first (the word kobra.job).
+cp systemd/kobra-bridge.service ~/.config/systemd/user/
+systemctl --user enable --now kobra-bridge
 ```
 
-## Design notes
+Without the logger, `kobra status` still works - it just asks the printer directly
+(about 0.3 s) instead of reading the logger's cache (about 0.04 s).
 
-Two ideas run through the whole codebase and are worth keeping:
+## First steps
 
-**Verify against the gcode, never against the request.** The slicer is driven
-by patching undocumented profile JSON, so a renamed or ignored key would
-otherwise print the requested value next to a claim that it was applied, and
-the resulting bad print gets blamed on the filament. `kobra-slice` reads
-temperature, bed temperature, placement, wall count and layer heights back out
-of the finished gcode and says explicitly when a request did not take.
+```bash
+kobra status                  # state, temperatures, layer, ETA
+kobra slots                   # what the multi-colour box holds, slots 1-4 left to right
+kobra snapshot plate.jpg      # is the plate clear?
+kobra help                    # every subcommand, one line each
+```
 
-This is not paranoia. Three keys were caught being silently dropped while
-building `kobra-3mf`: `z_offset` written as a JSON number instead of a string
-(the slicer skips the whole entry), `layer_height` left at the inherited 0.25
-because a user profile is a sparse overlay whose `inherits` chain nobody had
-resolved, and the purge line still drawn at the old height after a z-offset
-change. Each one produced a file that looked right in every summary.
+Slice and print a model:
 
-It also catches errors in the reading, which is the harder case. On 2026-09-06
-`initial_layer_speed = 30` was reported here as ignored, the slicer supposedly
-emitting 45 mm/s regardless — and a whole tool was written to work around it.
-The measurement was wrong: it had counted `G1 E-1.2 F2700`, a retraction, as a
-print move. Filtering for moves with X/Y **and** a positive E showed the slicer
-obeying the setting exactly. The workaround was deleted;
-`kobra-slice --start-speed` remains because capping the first layers is still
-sometimes wanted, not because the slicer needs correcting.
+```bash
+kobra-profiles list           # which profiles does the slicer know?
+kobra-slice model.stl -o /tmp/job.gcode --filament "PETG" --layer 0.2
+#   prints ETA and filament use, read back from the gcode - check the profile
+#   line it echoes before you print
+kobra snapshot                # plate clear?
+kobra-print /tmp/job.gcode --slot 2
+kobra status                  # and again, while it runs
+```
 
-**The printer only answers when asked.** It never pushes `info/report`
-spontaneously, and fault reasons are broadcast rather than queryable. That is
-what `kobra-logger` exists for: a fault nobody was listening for is otherwise
-lost, so it stays subscribed and appends to `~/.config/kobra/events.jsonl`.
+* Filament slots are numbered **1-4, left to right**, everywhere a human sees one.
+* `--filament` and `--process` take part of a profile name and prefer your own
+  profiles over the shipped ones. Always include the printer in the substring
+  (`"PLA @Anycubic Kobra S1"`), or you can match another printer's profile.
+* A multi-colour job names every slot it uses: `kobra-print job.gcode --slot 1,2,3,4`.
+  Build the project with `kobra-3mf out.3mf a.stl:1 b.stl:2` and slice it with
+  `kobra-slice out.3mf`.
+* Walk away from a print safely: `kobra-watch.py --label name --job job.gcode --gcode /tmp/job.gcode`.
 
-Operating knowledge that is about *this machine* rather than the code — bed
-shape, calibrated z-offset, filament profiles, failure codes — lives on the
-`SkillKobra` wiki page, not here.
+Every tool answers `--help`. `kobra help <command>` explains one subcommand in full.
 
-## Provenance
+## The tools
 
-This repository has two roots, and the merge that joined them is dated
-2026-09-09.
+| File | Purpose |
+|---|---|
+| `kobra` | status, watch, slots, camera, snapshot, stream, speed, pause/resume/stop, move/home/service, fan, dry, setslot, log, why, raw |
+| `kobra-setup` | extract the printer credentials from the slicer's config (once per machine) |
+| `kobra-slice` | STL or 3mf to gcode via AnycubicSlicerNext, with read-back of what was applied |
+| `kobra-3mf` | build a multi-material 3mf from several STLs, one filament slot each |
+| `kobra-print` | upload and start; slot mapping, bed-mesh decision, timelapse |
+| `kobra-profiles` | compare and move settings between the slicer GUI and the command line |
+| `kobra-watch.py` | watch one print from start to finish, mail on fault, pause or stall |
+| `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or for another script |
+| `kobra-logger` | systemd user service: log every state change and fault |
+| `kobra-dimcal`, `dimcal.scad` | dimensional calibration for a material: print rings, measure, get the rule |
+| `kobra-selftest` | record what the printer answers, check it again after an update (read-only) |
+| `systemd/` | user units for `kobra-logger` and `kobra-bridge` |
 
-The older line is `/data/joachim/git/kobra` on **job7**: local, without a
-remote. On 2026-09-06 job7 was powered off, so the tooling was reconstructed on
-**job6** from the deployed copies in `~/bin` and pushed here. That copy warned
-that the two would drift apart for good unless the histories were grafted
-together — and they did. For three days both were edited, neither knew about
-the other, and the per-layer stall budget and the speed-mode warning existed
-only in `~/bin` on job6 while `kobra-3mf`, `kobra-profiles` and the whole
-multi-material path existed only on job7.
+## Configuration
 
-Both histories are now in here, joined with `--allow-unrelated-histories`. The
-tree is job7's, because for every file both sides had, job7's was the newer;
-`dimcal.scad` and `README.md` came from job6. **There is one repository from
-here on**, this one, with `origin` on GitHub. A working copy without a remote
-is how this happened, so any second copy gets `origin` set before it gets
-edited.
+Everything works without configuration once `kobra-setup` has run. These environment
+variables adjust the defaults, which are those of the author's own setup:
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `KOBRA_MACHINE` | `kobra-slice` | name of your machine profile (default: a profile named "... joba hardened z+0.10") |
+| `KOBRA_FILAMENT` | `kobra-slice` | default `--filament` substring |
+| `KOBRA_PROCESS` | `kobra-slice` | default `--process` substring |
+| `KOBRA_PROFILE_DIR` | `kobra-slice` | where to read user profiles instead of the slicer's own folder |
+| `KOBRA_SLICER_BOX` | `kobra-slice` | distrobox to run the slicer in; empty means run it directly. Default: directly if `AnycubicSlicerNext` is on `PATH`, else a box called `ubuntu-nvidia` |
+| `KOBRA_3MF_TEMPLATE` | `kobra-3mf` | a 3mf saved from the slicer for your printer, whose filament and print settings are reused (or pass `--vorlage`) |
+| `KOBRA_OPENSCAD_HOST` | `kobra-dimcal` | render on this host over ssh when OpenSCAD crashes locally |
+| `KOBRA_MAILER` | `kobra-watch.py`, `kobra-mail-shots` | the mail script, default `~/bin/send-mail.py` |
+| `KOBRA_SNAPSHOT_DIR` | `kobra-mail-shots` | where the snapshots are kept before they are mailed |
+
+State lives in `~/.config/kobra/`: `conn.json` and the certificates (secret, mode 600),
+`last_seen.json` (the logger's cache), `events.jsonl` (the fault log), `baseline/`
+(what `kobra-selftest` recorded).
+
+### Mail
+
+`kobra-watch.py` and `kobra-mail-shots` do not send mail themselves. They call a
+script of yours, `~/bin/send-mail.py` or `$KOBRA_MAILER`, as
+`send-mail.py SUBJECT [--attach FILE]...` with the message body on standard input, and
+expect exit status 0 on success. Any wrapper around `sendmail`, `msmtp` or an SMTP
+library will do. Without it the tools still run; they only log that a mail failed.
+
+## Safety
+
+* **Starting a print moves and heats the machine.** Look at the plate first
+  (`kobra snapshot`), and read the profile and slot lines the tools echo.
+* `kobra stop` asks for `--yes`. `kobra raw <type>` publishes to a real topic of the
+  printer; an invented type is not a harmless no-op, so only use names the tools
+  already know.
+* Never push the print head by hand; use `kobra release` first.
+* The printer answers only when asked, and the reason for a fault is pushed, never
+  queryable. If you want to know why a print stopped, run `kobra last-error` first - it
+  reads what the logger heard; `kobra why` only catches a reason that is broadcast
+  while it listens.
+
+## How it is put together
+
+`kobra` is the wire to the printer and nothing else: MQTT over mutual TLS (port 9883),
+one subcommand per request, no dependency beyond the Python standard library.
+Everything that needs something else is a program of its own, next to it:
+
+* **A different dependency means a different program.** The slicer, OpenSCAD and the
+  mail script each get their own tool, so `kobra status` works on a machine that has
+  none of them.
+* **A different lifetime means a different program.** `kobra` answers and exits;
+  `kobra-logger` runs for ever, `kobra-watch.py` for the length of a print.
+* **Everything else belongs inside `kobra`.** If it only needs the MQTT connection, it
+  goes in and shares the status cache and the slot numbering.
+* **Tools call each other by name, not by copy.**
+
+Two ideas run through the code:
+
+**Verify against the gcode, never against the request.** The slicer is driven by
+patching undocumented profile files, and a renamed or ignored key would otherwise
+print the requested value next to a claim that it was applied. `kobra-slice` reads
+temperature, bed temperature, placement, walls and layer heights back out of the
+finished gcode and says so when a request did not take.
+
+**Trust the printer's reply, not the fact that it replied.** Many requests are answered
+with code 200 and ignored. The commands check for the state they asked for and exit
+non-zero when the printer does not report it.
+
+## Further reading
+
+* [AGENTS.md](AGENTS.md) - for anyone changing the tools: where new code goes, how to
+  find out what the printer understands by tracing the slicer, protocol quirks found
+  so far (upload fields, firmware typos, status codes).
+* `kobra help`, `<tool> --help` - the command reference, generated from the code.
+* `kobra-selftest checklist` - what to try by hand after a firmware or slicer update.
