@@ -19,6 +19,13 @@ operator resumed at the panel, and the last 16 layers ran with nobody watching.
 Repeats are held down by a cooldown rather than by quitting, and leaving a
 flagged pause sends a short all-clear so the mail thread has an ending.
 
+**One event, one mail.** An alert and the completion each carry their own
+picture in their own single mail. Until 2026-09-14 both additionally started a
+kobra-mail-shots series that arrived minutes later as a second mail: the same
+plate, photographed again while nothing moved, with the status lines repeated.
+Two mails for one event are noise, and the one that mattered was buried under
+the one that did not.
+
 Exit code: 0 if the print finished with nothing reported, 1 if anything was
 alerted, 2 if the watchdog itself crashed (which it mails, because an unnoticed
 watchdog death is exactly the failure this tool exists to prevent).
@@ -43,11 +50,11 @@ ap.add_argument("--stall-max", type=float, default=45,
                 help="minutes the layer counter may stand still")
 ap.add_argument("--poll", type=float, default=30, help="seconds between polls")
 ap.add_argument("--shots", type=int, default=0, metavar="N",
-                help="mail N chamber snapshots at three moments: the first "
-                     "layer, every alert, and every --shot-every minutes as "
+                help="mail N chamber snapshots every --shot-every minutes as "
                      "a sign of life. Delegates to kobra-mail-shots, which "
-                     "only reads. 0 = off. The finished plate is NOT covered "
-                     "by this - see --done-shots, which is on by default")
+                     "only reads. 0 = off. Alerts and the end of the print are "
+                     "NOT covered by this: both carry their own picture in "
+                     "their own single mail")
 ap.add_argument("--start-shots", type=int, default=3, metavar="N",
                 help="snapshots mailed once layer 2 has begun, regardless of "
                      "--shots (default %(default)s, 0 = off). Layer 2 rather "
@@ -55,13 +62,15 @@ ap.add_argument("--start-shots", type=int, default=3, metavar="N",
                      "visible as a whole, which is what tells you whether it "
                      "stuck - a picture taken during layer 1 shows half a "
                      "layer and answers nothing")
-ap.add_argument("--done-shots", type=int, default=3, metavar="N",
-                help="snapshots of the finished plate, mailed whenever the "
-                     "print ends - normally or early - regardless of --shots "
-                     "(default %(default)s, 0 = off). The result is the one "
-                     "thing the log cannot show, and a run watched without "
-                     "--shots used to end with a completion mail that showed "
-                     "nothing at all")
+ap.add_argument("--done-shots", type=int, default=1, metavar="N",
+                help="images of the finished plate in the completion mail "
+                     "(default %(default)s, 0 = off), regardless of --shots. "
+                     "One is normally enough: at the end the printer stands "
+                     "still and the head covers nothing, so a series adds "
+                     "frames rather than information. The result is the one "
+                     "thing the log cannot show. They travel IN the completion "
+                     "mail - until 2026-09-14 they arrived in a second mail "
+                     "minutes later, which doubled every print into two mails")
 ap.add_argument("--shot-every", type=float, default=30, metavar="MIN",
                 help="interval for the periodic sign-of-life mail (default "
                      "%(default)s, needs --shots)")
@@ -227,6 +236,25 @@ def snapshot(tag):
         return None
 
 
+def snapshots(tag, n, gap=8):
+    """n Aufnahmen in eine Mail, nicht in n Mails.
+
+    Dieselbe Idee wie snapshot(), nur mehrfach: fuer das fertige Teil. Ein
+    einziges Bild ist die Vorgabe, seit der Drucker am Ende stillsteht und
+    der Kopf nichts mehr verdeckt; mehr als eines ist nur noetig, wenn man
+    das Teil aus mehreren Richtungen sehen will. Der Abstand ist kurz - es
+    geht nicht darum, eine Bewegung zu zeigen, sondern Standpunkte.
+    """
+    pfade = []
+    for i in range(max(1, n)):
+        if i:
+            time.sleep(gap)
+        p = snapshot("%s-%d" % (tag, i + 1))
+        if p:
+            pfade.append(p)
+    return pfade
+
+
 def send_mail(subject, body, attach=()):
     """Mail, guarded end to end. Never raises, returns True on delivery.
 
@@ -275,11 +303,18 @@ def mail_shots(*extra, anzahl=None):
 
 
 def alert(subject, body):
+    """Eine Meldung, eine Mail - Text und ein Bild.
+
+    Hier stand bis 2026-09-14 zusaetzlich ein mail_shots-Aufruf, der Minuten
+    spaeter eine zweite Mail mit einer Bilderserie nachschob. Der Kopf steht
+    bei einer Stoerung still, das zweite Bild war also fast dasselbe wie das
+    erste, und was danach passiert, steht ohnehin im Log. Zwei Mails pro
+    Ereignis sind Rauschen; die eine traegt alles, was man zum Handeln braucht.
+    """
     shot = snapshot("alert")
     body += "\n\n-- letzte Statusausgabe --\n" + status()
     body += "\n-- letzter Fehler laut kobra last-error --\n" + run(["kobra", "last-error"], 60)
     send_mail(subject, body, [shot])
-    mail_shots("--note", "Aufnahmen nach der Meldung: " + subject)
 
 
 def _crash(exc_type, exc, tb):
@@ -595,6 +630,10 @@ while True:
             # noise - and "no mail" was ambiguous in the worst way: it looked
             # identical to a watchdog that had quietly died, which is the one
             # failure this tool exists to prevent.
+            # Eine Mail mit allem: Abschluss, Statuszeilen und dem Bild der
+            # fertigen Platte. Bis 2026-09-14 kam das Bild in einer eigenen,
+            # Minuten spaeteren Mail - zwei Mails fuer ein Ereignis, und die
+            # zweite sagte nichts, was die erste nicht schon gesagt haette.
             if not a.no_done_mail:
                 send_mail("Kobra: %s fertig (Schicht %d/%d)"
                           % (a.label, last_layer, last_total),
@@ -602,19 +641,15 @@ while True:
                            "Meldungen - siehe die frueheren Mails und %s.\n\n"
                            % LOG if alerted else
                            "Der Druck ist ohne Zwischenfall durchgelaufen "
-                           "(%.1f min).\n\n" % ((now - t0) / 60)) + status())
-            mail_shots("--note", "Aufnahmen der fertigen Platte.",
-                       anzahl=a.done_shots)
+                           "(%.1f min).\n\n" % ((now - t0) / 60)) + status(),
+                          snapshots("fertig", a.done_shots))
             sys.exit(1 if alerted else 0)
         alert("Kobra: %s-Druck vorzeitig beendet (Schicht %d/%d)"
               % (a.label, last_layer, last_total),
               "Der Drucker ist wieder frei, obwohl der Druck noch nicht fertig war.")
-        # alert() hat schon eine Serie angestossen, falls --shots gesetzt ist;
-        # ohne --shots waere von der abgebrochenen Platte sonst nichts zu
-        # sehen - und gerade dann will man sie sehen.
-        if not a.shots:
-            mail_shots("--note", "Aufnahmen der abgebrochenen Platte.",
-                       anzahl=a.done_shots)
+        # Das Ausweich-mail_shots, das hier bis 2026-09-14 stand, ist mit der
+        # Konsolidierung von alert() entfallen: die Meldung bringt ihr Bild
+        # jetzt selbst mit, auch von der abgebrochenen Platte.
         sys.exit(1)
 
     if printing_since is None and now - t0 > INIT_MAX and once("init"):
