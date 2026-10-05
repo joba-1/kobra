@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Upload a gcode file to the Kobra S1 and start printing it.
 
-    kobra-print job.gcode [--slot N] [--timelapse] [--name NAME] [--no-start]
+    kobra-print job.gcode [--slot N[,N...]] [--timelapse] [--name NAME] [--no-start]
 
 Upload and start are two separate steps in the printer's protocol; this does
 both. Prints the printer's own reply so a refusal is visible rather than silent.
@@ -10,7 +10,7 @@ import argparse
 
 # Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
 # hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
-EPILOG = "ausfuehrlich: wiki:SkillKobra"
+EPILOG = "mehr: README.md und AGENTS.md in https://github.com/joba-1/kobra"
 import hashlib
 import json
 import os
@@ -344,8 +344,9 @@ def check_speed_mode(path):
 def main():
     ap = argparse.ArgumentParser(epilog=EPILOG)
     ap.add_argument("gcode")
-    ap.add_argument("--slot", type=int, default=None,
-                    help="ACE filament slot 1-4, left to right (see 'kobra slots')")
+    ap.add_argument("--slot", default=None, metavar="N[,N...]",
+                    help="ACE filament slot 1-4, left to right (see 'kobra slots'). "
+                         "A multi-material job names every slot it uses: --slot 1,2,3,4")
     ap.add_argument("--level", action="store_true",
                     help="force a full bed mesh even if it would be skipped")
     ap.add_argument("--no-level", action="store_true",
@@ -421,20 +422,27 @@ def main():
 
     ams = {}
     if args.slot is not None:
-        if not 1 <= args.slot <= 4:
-            die("--slot is 1-4 (left to right), got %d" % args.slot)
-        # user-facing numbering is 1-4; the firmware wants 0-3.
-        wire_slot = args.slot - 1
-        sl = slot_info(wire_slot)
-        colour = list(sl.get("color") or [0, 0, 0])
-        while len(colour) < 4:
-            colour.append(255)
-        ams = {"use_ams": True, "ams_box_mapping": [
-            {"paint_index": wire_slot, "ams_index": wire_slot,
-             "material_type": sl.get("type") or "PLA",
-             "paint_color": colour, "ams_color": colour}]}
-        print("slot %d: %s rgb%s" % (args.slot, sl.get("type"),
-                                     tuple(colour[:3])))
+        try:
+            slots = [int(x) for x in str(args.slot).split(",")]
+        except ValueError:
+            die("--slot is a number 1-4 or a list like 1,2,3,4, got %r" % args.slot)
+        if not slots or len(set(slots)) != len(slots) or not all(1 <= n <= 4 for n in slots):
+            die("--slot is 1-4 (left to right), each at most once, got %s" % args.slot)
+        mapping = []
+        for n in slots:
+            # user-facing numbering is 1-4; the firmware wants 0-3. A
+            # multi-material job gets one entry per slot, paint_index =
+            # ams_index: the gcode's tool Tn is the slot (kobra-3mf).
+            wire_slot = n - 1
+            sl = slot_info(wire_slot)
+            colour = list(sl.get("color") or [0, 0, 0])
+            while len(colour) < 4:
+                colour.append(255)
+            mapping.append({"paint_index": wire_slot, "ams_index": wire_slot,
+                            "material_type": sl.get("type") or "PLA",
+                            "paint_color": colour, "ams_color": colour})
+            print("slot %d: %s rgb%s" % (n, sl.get("type"), tuple(colour[:3])))
+        ams = {"use_ams": True, "ams_box_mapping": mapping}
 
     # md5, filesize and filetype:1 are all required - without them the printer
     # answers 10105 "download failed", which looks like a path problem.

@@ -19,10 +19,11 @@ Die Zuordnung Objekt -> Slot steht in Metadata/model_settings.config als
 <metadata key="extruder" value="N"/> je Objekt, nicht in den Optionen.
 """
 import argparse
+import json
 
 # Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
 # hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
-EPILOG = "ausfuehrlich: wiki:SkillKobra"
+EPILOG = "mehr: README.md und AGENTS.md in https://github.com/joba-1/kobra"
 import os
 import re
 import shutil
@@ -31,7 +32,10 @@ import sys
 import tempfile
 import zipfile
 
-VORLAGE = os.path.expanduser("~/Nextcloud/Documents/3d/WallboxDeckel.3mf")
+# Template project whose filament vectors and print settings are reused: any
+# 3mf saved from the slicer GUI for this printer (KOBRA_3MF_TEMPLATE or --vorlage).
+VORLAGE = os.path.expanduser(os.environ.get(
+    "KOBRA_3MF_TEMPLATE", "~/Nextcloud/Documents/3d/WallboxDeckel.3mf"))
 CLI_PROFILE = os.path.expanduser("~/.config/kobra/profiles")
 # Farben der ACE-Slots, wie `kobra slots` sie meldet
 ACE_FARBEN = {1: "#AEBCCE", 2: "#1A1A1A", 3: "#F7E6DE", 4: "#009CBD"}
@@ -145,6 +149,12 @@ def main():
                          "(Vorgabe: %(default)s). Sonst gelten die der "
                          "Vorlage, und die kennen weder Rand noch erste "
                          "Schicht 0.3 mm.")
+    ap.add_argument("--flush", type=float, default=None, metavar="FAKTOR",
+                    help="Spuelmenge beim Farbwechsel (flush_multiplier). "
+                         "Ohne Angabe gilt der Wert der Slicer-GUI aus "
+                         "AnycubicSlicerNext.conf (app.flush_multiplier), "
+                         "sonst der der Vorlage: 1.0 verdoppelt bis "
+                         "verdreifacht Zeit und Filament gegenueber 0.3")
     ap.add_argument("--vorlage", default=VORLAGE,
                     help="3mf, dessen Filament- und Druckeinstellungen "
                          "uebernommen werden (Vorgabe: %(default)s)")
@@ -518,6 +528,25 @@ def main():
             print("  Purge in %s: Zeichenhoehe -> %.2f mm"
                   % (schluessel, lay1 + zoff))
         _j2.dump(dp, open(cfgp, "w"), indent=4, ensure_ascii=False)
+
+        # Spuelmenge: die GUI rechnet mit ihrem eigenen flush_multiplier
+        # (0.3), die Vorlage trug 1. Dasselbe Projekt kostete per CLI ein
+        # Mehrfaches an Zeit und Filament; Messwerte stehen in der Doku.
+        flush = a.flush
+        if flush is None:
+            try:
+                conf = json.load(open(os.path.expanduser(
+                    "~/.config/AnycubicSlicerNext/AnycubicSlicerNext.conf")))
+                flush = float(conf["app"]["flush_multiplier"])
+            except (OSError, ValueError, KeyError):
+                flush = None
+        if flush is not None:
+            dpf = json.load(open(cfgp))
+            alt = dpf.get("flush_multiplier")
+            dpf["flush_multiplier"] = "%g" % flush
+            json.dump(dpf, open(cfgp, "w"), indent=4, ensure_ascii=False)
+            print("  Spuelmenge (flush_multiplier): %g (Vorlage: %s)"
+                  % (flush, alt))
 
         out = os.path.abspath(os.path.expanduser(a.out))
         files = [os.path.relpath(os.path.join(r, n), tmp)
