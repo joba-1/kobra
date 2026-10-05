@@ -41,7 +41,7 @@ import argparse
 
 # Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
 # hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
-EPILOG = "ausfuehrlich: wiki:SkillKobra"
+EPILOG = "mehr: README.md und AGENTS.md in https://github.com/joba-1/kobra"
 import csv
 import os
 import subprocess
@@ -54,13 +54,23 @@ BORES = (10, 20, 40, 70)
 
 
 def build_stl(out):
-    """Render the plate on job4 - OpenSCAD segfaults on job6 (see SkillKobra)."""
-    subprocess.run(["scp", "-q", SCAD, "job4:/tmp/dimcal.scad"], check=True)
-    subprocess.run(["ssh", "job4",
+    """Render the plate with OpenSCAD: here, or on KOBRA_OPENSCAD_HOST over ssh.
+
+    Set KOBRA_OPENSCAD_HOST when OpenSCAD crashes on this machine; it is then
+    run there headless and the STL is copied back.
+    """
+    host = os.environ.get("KOBRA_OPENSCAD_HOST")
+    if not host:
+        subprocess.run(["openscad", "-o", out, SCAD], check=True,
+                       env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return out
+    subprocess.run(["scp", "-q", SCAD, host + ":/tmp/dimcal.scad"], check=True)
+    subprocess.run(["ssh", host,
                     "QT_QPA_PLATFORM=offscreen openscad -o /tmp/dimcal.stl "
                     "/tmp/dimcal.scad"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["scp", "-q", "job4:/tmp/dimcal.stl", out], check=True)
+    subprocess.run(["scp", "-q", host + ":/tmp/dimcal.stl", out], check=True)
     return out
 
 

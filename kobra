@@ -396,7 +396,7 @@ def cmd_raw():
 
 # kobra-bridge.service: plain 127.0.0.1:1884 -> mTLS printer:9883. Not 1883:
 # a local 1883 is where everyone expects the house broker, and the bridge
-# must never be mistaken for it (see wiki:Job4Retirement).
+# must never be mistaken for it .
 BRIDGE_PORT = 1884
 
 
@@ -1479,7 +1479,7 @@ dependency is its own program - each one answers --help:
   kobra-logger    the systemd --user service that feeds status and log
   kobra-setup     extract the printer credentials, once per machine
 
-ausfuehrlich: wiki:SkillKobra""")
+more: README.md and AGENTS.md at https://github.com/joba-1/kobra""")
 
 
 

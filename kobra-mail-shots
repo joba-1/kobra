@@ -8,7 +8,7 @@
 # Reads only: it pulls status and frames off the video stream, so it never
 # pauses, slows or otherwise touches a print.
 #
-# See wiki:SkillKobra, section "Snapshots by mail".
+# See README.md; the mailer is $KOBRA_MAILER (default ~/bin/send-mail.py).
 
 set -u
 PROG=${0##*/}
@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
 done
 
 LOG=~/.config/kobra/mail-shots.log
-S=~/Nextcloud/Documents/3d/snapshots
+S=${KOBRA_SNAPSHOT_DIR:-$HOME/Nextcloud/Documents/3d/snapshots}
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$LOG"; }
 status() { kobra status 2>/dev/null; }
 free_p() { status | grep -q '^printer: free'; }
@@ -105,6 +105,6 @@ fi
   echo "$ok von $SHOTS Aufnahmen, je ${GAP}s auseinander."
   [ -n "$hinweis" ] && { echo; echo "$hinweis"; }
   echo; echo "$st"
-} | ~/bin/send-mail.py ${att[@]+"${att[@]}"} \
+} | "${KOBRA_MAILER:-$HOME/bin/send-mail.py}" ${att[@]+"${att[@]}"} \
       "${SUBJECT:-$LABEL: Schnappschuesse}" \
   && say "MAILED ($ok Bilder)" || say "MAIL FAILED"

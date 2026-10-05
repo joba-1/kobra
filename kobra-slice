@@ -4,7 +4,8 @@
     kobra-slice model.stl [-o out.gcode] [--layer 0.2] [--max-speed 60]
                  [--filament PETG] [--temp 230] [--brim] [--skirt N] [--json]
 
-Runs the slicer inside the ubuntu-nvidia distrobox, applying settings by
+Runs the slicer (natively if AnycubicSlicerNext is on PATH, else inside the
+distrobox named by KOBRA_SLICER_BOX), applying settings by
 patching a copy of a profile JSON (the CLI has no per-setting flags).
 Prints the ETA and filament usage read back from the gcode header.
 """
@@ -12,7 +13,7 @@ import argparse
 
 # Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
 # hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
-EPILOG = "ausfuehrlich: wiki:SkillKobra"
+EPILOG = "mehr: README.md und AGENTS.md in https://github.com/joba-1/kobra"
 import json
 import math
 import os
@@ -33,13 +34,15 @@ SYS = os.path.expanduser("~/.config/AnycubicSlicerNext/system/Anycubic")
 # funktionieren.
 # Vorgabe ist das eigene Verzeichnis, sobald es existiert - eine
 # Umgebungsvariable als einzige Absicherung waere eine stille Falle: sie
-# greift bei "ssh job6 kobra-slice ..." nicht, und die CLI liefe dann
+# greift bei "ssh host kobra-slice ..." nicht, und die CLI liefe dann
 # unbemerkt wieder auf den Profilen der GUI.
 _CLI_PROFILES = os.path.expanduser("~/.config/kobra/profiles")
 USERS = os.path.expanduser(os.environ.get("KOBRA_PROFILE_DIR")
                            or (_CLI_PROFILES if os.path.isdir(_CLI_PROFILES)
                                else "~/.config/AnycubicSlicerNext/user"))
-MACHINE_DEFAULT = "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.10"
+# Default machine profile; set KOBRA_MACHINE to the name of your own.
+MACHINE_DEFAULT = os.environ.get(
+    "KOBRA_MACHINE", "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.10")
 
 PLATE = 250.0
 # The bed's residual high spot after the Kapton shim, located 2026-09-05: a
@@ -52,7 +55,10 @@ BUMP_X, BUMP_Y, BUMP_R = 50.0, 200.0, 30.0
 # merged machine must be handed to the slicer under it whatever the user
 # profile is called - otherwise: "process not compatible with printer".
 SYSTEM_MACHINE_NAME = "Anycubic Kobra S1 0.4 nozzle"
-BOX = "ubuntu-nvidia"
+# Where the slicer runs: natively when it is on PATH, otherwise in a
+# distrobox (KOBRA_SLICER_BOX, default ubuntu-nvidia; empty means native).
+BOX = os.environ.get("KOBRA_SLICER_BOX",
+                     "" if shutil.which("AnycubicSlicerNext") else "ubuntu-nvidia")
 
 
 def die(msg):
@@ -64,10 +70,9 @@ def user_roots(kind):
 
     The slicer files profiles under an account directory named after the
     Anycubic cloud user id, or "default" when signed out - and one machine can
-    carry both. Measured 2026-09-05: job6 has 579964 populated and default
-    empty, job7 has only default. Hardcoding a single id therefore found
-    nothing at all on any host where it differed, and the script's own
-    defaults matched no file: "no filament profile matching ...".
+    carry both, and which one holds the profiles differs from machine to
+    machine. Hardcoding a single id therefore found nothing at all on any
+    host where it differed: "no filament profile matching ...".
 
     Accounts are walked in sorted order so that which one wins, when two hold
     a matching name, is at least repeatable.
@@ -509,21 +514,20 @@ def _xy_shift(xs, ys, cx, cy):
 def stl_translate_to(src, dst, cx, cy):
     """Copy an STL, moving its XY bounding-box centre to (cx, cy).
 
-    The slicer CLI has no placement option - checked 2026-09-05, it offers
+    The slicer CLI has no placement option - it offers
     --arrange, --rotate, --scale and nothing that puts a model at a chosen
     spot. So the position has to be baked into the mesh and the arranger
     switched off, which is what the caller does.
 
-    Why this is not numpy-stl: job6 blocks pip (PEP 668, openSUSE) and does not
-    package it, leaving a venv whose interpreter path would have to go into this
-    script's shebang - the exact portability bug f9fabf0 removed from this file.
-    Shifting an existing mesh is one addition on a vertex array, not a mesh
-    library, so it is done here instead.
+    Why this is not numpy-stl: a mesh library would mean a venv whose interpreter
+    path has to go into this script's shebang, which breaks portability.
+    Shifting an existing mesh is one addition on a vertex array (plain numpy),
+    not a mesh library, so it is done here instead.
 
     Both flavours are handled. Binary is identified by its exact length,
     84 + 50*n, rather than by the leading "solid" - plenty of binary writers
     put that word in the header too, and trusting it corrupts the file. ASCII
-    is what openSCAD on job4 emits, so it is not a hypothetical case.
+    is what OpenSCAD emits, so it is not a hypothetical case.
     """
     import numpy as np
 
@@ -879,10 +883,15 @@ def main():
     ap.add_argument("--max-speed", type=float, default=60,
                     help="cap all print speeds (mm/s); 0 = leave profile alone")
     ap.add_argument("--filament",
-                    default="GEEETECH PETG BTBD072BN @Anycubic Kobra S1 0.4 nozzle - joba petg transparent",
-                    help="filament profile substring, e.g. 'Geeetech PETG'")
-    ap.add_argument("--process", default="0.20mm Standard @Anycubic Kobra S1 0.4",
-                    help="process profile substring")
+                    default=os.environ.get(
+                        "KOBRA_FILAMENT",
+                        "GEEETECH PETG BTBD072BN @Anycubic Kobra S1 0.4 nozzle - joba petg transparent"),
+                    help="filament profile substring, e.g. 'Geeetech PETG' "
+                         "(default: $KOBRA_FILAMENT)")
+    ap.add_argument("--process",
+                    default=os.environ.get("KOBRA_PROCESS",
+                                           "0.20mm Standard @Anycubic Kobra S1 0.4"),
+                    help="process profile substring (default: $KOBRA_PROCESS)")
     ap.add_argument("--plate", default="Textured PEI Plate",
                     help="build plate type; picks the bed temperature. "
                          "The slicer default is Engineering Plate, whose "
@@ -1237,7 +1246,8 @@ def main():
                      " ".join(sh(x) for x in [stl] + extra_stl)))
         if os.environ.get("KOBRA_SHOW_CMD"):
             sys.stderr.write("CMD: " + cmd + "\n")
-        r = subprocess.run(["distrobox", "enter", BOX, "--", "bash", "-lc", cmd],
+        run_in = (["distrobox", "enter", BOX, "--"] if BOX else [])
+        r = subprocess.run(run_in + ["bash", "-lc", cmd],
                            capture_output=True, text=True)
 
         produced = os.path.join(workdir, "plate_1.gcode")

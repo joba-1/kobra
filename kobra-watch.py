@@ -37,7 +37,7 @@ import argparse, datetime, json, os, re, subprocess, sys, time
 
 # Wohin bei Fragen, die ueber die Optionsliste hinausgehen. Jedes Werkzeug
 # hier zeigt dieselbe Zeile, damit der Weg zur Doku immer derselbe ist.
-EPILOG = "ausfuehrlich: wiki:SkillKobra"
+EPILOG = "mehr: README.md und AGENTS.md in https://github.com/joba-1/kobra"
 
 ap = argparse.ArgumentParser(epilog=EPILOG)
 ap.add_argument("--label", required=True,
@@ -171,7 +171,7 @@ def stall_budget(layer, mode=2):
     return (LAYER_S[i] / SPEED_FACTOR.get(mode, 1.0)) * STALL_FACTOR + STALL_MARGIN
 slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label).strip("-").lower()
 EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
-MAILER = os.path.expanduser("~/bin/send-mail.py")
+MAILER = os.path.expanduser(os.environ.get("KOBRA_MAILER", "~/bin/send-mail.py"))
 LOG = os.path.expanduser("~/.config/kobra/watch-%s.log" % slug)
 
 
