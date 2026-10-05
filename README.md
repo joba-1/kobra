@@ -30,7 +30,8 @@ What you get:
 * **Unattended prints** - a watchdog mails you when a print stalls, pauses or fails,
   with a picture of the plate, and a logger that records every fault the printer
   announces (fault reasons are pushed, not queryable, so something has to be listening).
-* **Calibration helpers** - dimensional calibration rings per material, and a
+* **Calibration helpers** - find out how much a material shrinks so that holes and
+  press fits come out the right size (`kobra-dimcal`, optional, see below), and a
   self-test that records what the printer answers so you can check it again after a
   firmware or slicer update.
 
@@ -67,7 +68,7 @@ git clone https://github.com/joba-1/kobra.git
 cd kobra
 mkdir -p ~/bin ~/.config/systemd/user          # ~/bin must be on your PATH
 install -m 755 kobra kobra-* ~/bin/
-cp dimcal.scad ~/bin/                          # kobra-dimcal looks for it next to itself
+cp dimcal.scad ~/bin/                          # only for kobra-dimcal (optional), it must sit next to it
 kobra-setup                                    # once: credentials from the slicer's config
 kobra status                                   # does the printer answer?
 ```
@@ -139,9 +140,32 @@ Every tool answers `--help`. `kobra help <command>` explains one subcommand in f
 | `kobra-watch.py` | watch one print from start to finish, mail on fault, pause or stall |
 | `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or for another script |
 | `kobra-logger` | systemd user service: log every state change and fault |
-| `kobra-dimcal`, `dimcal.scad` | dimensional calibration for a material: print rings, measure, get the rule |
+| `kobra-dimcal`, `dimcal.scad` | optional: print test rings in a material, measure them, get the size correction for that material (see below) |
 | `kobra-selftest` | record what the printer answers, check it again after an update (read-only) |
 | `systemd/` | user units for `kobra-logger` and `kobra-bridge` |
+
+## Optional: parts that come out the right size (`kobra-dimcal`)
+
+Printed holes come out smaller than modelled, and by how much depends on the filament.
+For anything that has to fit - a press fit, a lid, a bearing seat - you need to know the
+correction for that material. `kobra-dimcal` finds it with one test plate (about 35
+minutes and 11 g of filament). You do not need it to print anything else.
+
+```bash
+kobra-dimcal print --filament "PETG" --slot 2   # renders, slices and starts the plate
+# measure every ring with calipers (bore and outer diameter), write a CSV:
+#   set,nominal_bore,bore,outer
+#   front-left,10,9.62,13.75
+kobra-dimcal analyse measurements.csv           # prints the correction for this material
+```
+
+The plate carries concentric rings with 10, 20, 40 and 70 mm bores, in two identical sets
+on opposite corners of the plate. The 10 mm ring is what separates the two kinds of error:
+a constant offset in millimetres (the same at every size) from a proportional one (a
+percentage of the size). The analysis tells you which one you have, and therefore how much
+to enlarge a bore in your CAD model, for example "+1 %" or "+0.4 mm". It needs OpenSCAD
+(it renders `dimcal.scad`, which is in this repository), and the slicer like `kobra-slice`.
+`kobra-dimcal --help` and the header of the script explain the method in full.
 
 ## Configuration
 
