@@ -9,7 +9,20 @@ try:
 except AttributeError:
     pass
 
-CFG = os.path.expanduser("~/.config/kobra")
+# Where things live: credentials in KOBRA_CONF_DIR, the status cache in
+# KOBRA_RUN_DIR, logs in KOBRA_LOG_DIR. Installed as services (install.sh):
+# /etc/kobra, /run/kobra (memory), /var/log/kobra; otherwise all of it is in
+# ~/.config/kobra, as before. Per-user state (profiles, baselines) stays there.
+USERDIR = os.path.expanduser("~/.config/kobra")
+
+
+def _where(env, system):
+    return os.environ.get(env) or (system if os.path.isdir(system) else USERDIR)
+
+
+CFG = _where("KOBRA_CONF_DIR", "/etc/kobra")
+RUN = _where("KOBRA_RUN_DIR", "/run/kobra")
+LOGDIR = _where("KOBRA_LOG_DIR", "/var/log/kobra")
 conn = json.load(open(CFG + "/conn.json"))
 HOST = conn["ip"]; PORT = 9883
 USER = conn["username"].encode(); PASS = conn["password"].encode()
@@ -159,7 +172,7 @@ def status_json(d):
     }
 
 
-CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
+CACHE = os.path.join(RUN, "last_seen.json")
 # Paired with kobra-logger's POLL_S (currently 2.0) + CACHE_FLUSH_S (1.0) -
 # keep a comfortable margin over their sum or this cache path rarely fires.
 # No shared source of truth (each tool here is self-contained), so this
@@ -210,7 +223,7 @@ def cmd_status():
     """kobra status [topic|--json] - one-line summary: state, temperatures, job, ETA.
 
     With no topic: served from the cache kobra-logger keeps warm
-    (~/.config/kobra/last_seen.json) whenever it is fresher than 5s.
+    ($KOBRA_RUN_DIR/last_seen.json: /run/kobra, else ~/.config/kobra) whenever it is fresher than 5s.
     kobra-logger actively polls "info" every 2s to keep this cache fresh -
     the printer does NOT push info/report spontaneously on its own, so
     without that poll loop this cache would go stale (verified empirically:
@@ -967,7 +980,7 @@ def cmd_why():
         print("nothing reported - printer is not complaining")
 
 
-EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+EVENTS = os.path.join(LOGDIR, "events.jsonl")
 
 
 def _read_events():
@@ -990,7 +1003,7 @@ def _fmt_event(rec):
 def cmd_log():
     """kobra log [N] - show the last N persistent-logger events (default 20).
 
-    Reads ~/.config/kobra/events.jsonl, written continuously by the
+    Reads events.jsonl in $KOBRA_LOG_DIR (/var/log/kobra, else ~/.config/kobra), written by the
     kobra-logger service (systemctl --user status kobra-logger) so state
     changes and fault/reason broadcasts are captured even when nothing was
     watching live - unlike `kobra why`, which only listens for a short window

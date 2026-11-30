@@ -1,0 +1,28 @@
+[Unit]
+Description=Kobra S1 in Home Assistant over MQTT discovery (system service, user kobra)
+Documentation=https://github.com/joba-1/kobra
+After=network-online.target kobra-logger.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kobra
+Group=kobra
+UMask=0007
+EnvironmentFile=/etc/kobra/env
+ExecStart=/usr/local/lib/kobra/bin/kobra-ha
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/kobra /var/log/kobra /var/lib/kobra
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

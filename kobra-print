@@ -23,7 +23,20 @@ import sys
 import time
 import uuid
 
-CFG = os.path.expanduser("~/.config/kobra")
+# Where things live: credentials in KOBRA_CONF_DIR, the status cache in
+# KOBRA_RUN_DIR, logs in KOBRA_LOG_DIR. Installed as services (install.sh):
+# /etc/kobra, /run/kobra (memory), /var/log/kobra; otherwise all of it is in
+# ~/.config/kobra, as before. Per-user state (profiles, baselines) stays there.
+USERDIR = os.path.expanduser("~/.config/kobra")
+
+
+def _where(env, system):
+    return os.environ.get(env) or (system if os.path.isdir(system) else USERDIR)
+
+
+CFG = _where("KOBRA_CONF_DIR", "/etc/kobra")
+RUN = _where("KOBRA_RUN_DIR", "/run/kobra")
+LOGDIR = _where("KOBRA_LOG_DIR", "/var/log/kobra")
 conn = json.load(open(os.path.join(CFG, "conn.json")))
 HOST = conn["ip"]
 USER = conn["username"].encode()
@@ -130,7 +143,7 @@ def info():
     die("no info reply from printer")
 
 
-LEVEL_STATE = os.path.join(CFG, "last_mesh")
+LEVEL_STATE = os.path.join(USERDIR, "last_mesh")
 SMALL_MM = 120.0          # a part this size or less does not need a full mesh
 OFF_CENTRE_MM = 40.0      # ... as long as it sits near the middle of the plate
 

@@ -53,7 +53,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-LOG=~/.config/kobra/mail-shots.log
+LOGDIR=${KOBRA_LOG_DIR:-$([ -d /var/log/kobra ] && echo /var/log/kobra || echo ~/.config/kobra)}
+LOG=$LOGDIR/mail-shots.log
 S=${KOBRA_SNAPSHOT_DIR:-$HOME/Nextcloud/Documents/3d/snapshots}
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$LOG"; }
 status() { kobra status 2>/dev/null; }

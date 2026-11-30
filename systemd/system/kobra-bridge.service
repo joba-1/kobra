@@ -1,0 +1,21 @@
+[Unit]
+Description=Kobra S1 MQTT TLS bridge, plain 127.0.0.1:1884 -> mTLS printer:9883 (system service, user kobra)
+Documentation=https://github.com/joba-1/kobra
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kobra
+Group=kobra
+EnvironmentFile=/etc/kobra/env
+ExecStart=/usr/bin/socat TCP-LISTEN:1884,bind=127.0.0.1,reuseaddr,fork OPENSSL:${KOBRA_PRINTER}:9883,cert=/etc/kobra/client-combined.pem,verify=0,commonname=
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -100,6 +100,30 @@ systemctl --user enable --now kobra-bridge
 Without the logger, `kobra status` still works - it just asks the printer directly
 (about 0.3 s) instead of reading the logger's cache (about 0.04 s).
 
+### As system services (job6)
+
+The three long-running parts - `kobra-logger`, `kobra-ha` and `kobra-bridge` - can
+run as system services under their own user instead of user services from `~/bin`:
+
+```bash
+sudo ./install.sh            # install / update; --uninstall removes the units
+```
+
+| What | Where |
+|---|---|
+| programs the services run | `/usr/local/lib/kobra/bin` |
+| credentials, `env`, `mail.env` | `/etc/kobra` (root:kobra 0640, copied once from `~/.config/kobra`) |
+| status cache `last_seen.json` (rewritten every 2 s) | `/run/kobra` - in memory, recreated at boot (`/etc/tmpfiles.d/kobra.conf`) |
+| `events.jsonl`, `mail-shots.log`, `watch-*.log` | `/var/log/kobra` |
+| home of the user `kobra`, mailed snapshots | `/var/lib/kobra` |
+
+The installing user joins group `kobra` and gets ACLs on these places. The
+command-line tools look there whenever the directories exist (`KOBRA_CONF_DIR`,
+`KOBRA_RUN_DIR`, `KOBRA_LOG_DIR` override), otherwise everything stays in
+`~/.config/kobra` as before. Per-user state (profiles, baselines, `last_mesh`)
+stays in `~/.config/kobra` either way. After re-running `kobra-setup`, copy the new
+credentials to `/etc/kobra` (delete them there and run `install.sh` again).
+
 ## First steps
 
 ```bash

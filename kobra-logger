@@ -4,11 +4,11 @@
 Runs forever (meant to be a systemd --user service) and:
 
  * appends every state change and every fault/reason broadcast to
-   ~/.config/kobra/events.jsonl, so `kobra last-error` / `kobra log` can
+   events.jsonl in $KOBRA_LOG_DIR (/var/log/kobra), so `kobra last-error` / `kobra log` can
    answer for events that happened before anyone was watching live - the gap
    `kobra why` has, since it only listens for a short window while running;
  * keeps the single latest message seen per MQTT topic in
-   ~/.config/kobra/last_seen.json, so `kobra status [topic]` can answer
+   last_seen.json in $KOBRA_RUN_DIR (/run/kobra, memory), so `kobra status [topic]` can answer
    instantly from cache instead of opening a connection and waiting for the
    printer to push a fresh one. This is a last-seen cache, not history - one
    entry per topic, overwritten every time. There are few enough distinct
@@ -30,7 +30,20 @@ if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
     raise SystemExit(0)
 
 
-CFG = os.path.expanduser("~/.config/kobra")
+# Where things live: credentials in KOBRA_CONF_DIR, the status cache in
+# KOBRA_RUN_DIR, logs in KOBRA_LOG_DIR. Installed as services (install.sh):
+# /etc/kobra, /run/kobra (memory), /var/log/kobra; otherwise all of it is in
+# ~/.config/kobra, as before. Per-user state (profiles, baselines) stays there.
+USERDIR = os.path.expanduser("~/.config/kobra")
+
+
+def _where(env, system):
+    return os.environ.get(env) or (system if os.path.isdir(system) else USERDIR)
+
+
+CFG = _where("KOBRA_CONF_DIR", "/etc/kobra")
+RUN = _where("KOBRA_RUN_DIR", "/run/kobra")
+LOGDIR = _where("KOBRA_LOG_DIR", "/var/log/kobra")
 conn = json.load(open(CFG + "/conn.json"))
 HOST = conn["ip"]; PORT = 9883
 USER = conn["username"].encode(); PASS = conn["password"].encode()
@@ -38,10 +51,10 @@ D = conn["deviceId"]; M = str(conn["modeId"])
 BASE = "anycubic/anycubicCloud/v1"
 PUB = BASE + "/printer/public/" + M + "/" + D + "/"
 
-EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+EVENTS = os.path.join(LOGDIR, "events.jsonl")
 MAX_BYTES = 5_000_000
 FAULT_COOLDOWN_S = 300  # re-log an unchanged, still-ongoing fault at most this often
-CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
+CACHE = os.path.join(RUN, "last_seen.json")
 CACHE_FLUSH_S = 1.0
 CMD = BASE + "/web/printer/" + M + "/" + D + "/"
 # Paired with kobra's STALE_S (currently 5.0) - keep POLL_S + CACHE_FLUSH_S

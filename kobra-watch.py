@@ -170,9 +170,12 @@ def stall_budget(layer, mode=2):
     # an operator stop reading the mails.
     return (LAYER_S[i] / SPEED_FACTOR.get(mode, 1.0)) * STALL_FACTOR + STALL_MARGIN
 slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label).strip("-").lower()
-EVENTS = os.path.expanduser("~/.config/kobra/events.jsonl")
+_LOGDIR = (os.environ.get("KOBRA_LOG_DIR")
+           or ("/var/log/kobra" if os.path.isdir("/var/log/kobra")
+               else os.path.expanduser("~/.config/kobra")))
+EVENTS = os.path.join(_LOGDIR, "events.jsonl")
 MAILER = os.path.expanduser(os.environ.get("KOBRA_MAILER", "~/bin/send-mail.py"))
-LOG = os.path.expanduser("~/.config/kobra/watch-%s.log" % slug)
+LOG = os.path.join(_LOGDIR, "watch-%s.log" % slug)
 
 
 def log(msg):

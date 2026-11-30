@@ -34,8 +34,21 @@ Exit status of `check`: 0 when nothing failed, 1 otherwise.
 """
 import glob, json, os, re, subprocess, sys, tempfile, time
 
-CFG = os.path.expanduser("~/.config/kobra")
-BASEDIR = CFG + "/baseline"
+# Where things live: credentials in KOBRA_CONF_DIR, the status cache in
+# KOBRA_RUN_DIR, logs in KOBRA_LOG_DIR. Installed as services (install.sh):
+# /etc/kobra, /run/kobra (memory), /var/log/kobra; otherwise all of it is in
+# ~/.config/kobra, as before. Per-user state (profiles, baselines) stays there.
+USERDIR = os.path.expanduser("~/.config/kobra")
+
+
+def _where(env, system):
+    return os.environ.get(env) or (system if os.path.isdir(system) else USERDIR)
+
+
+CFG = _where("KOBRA_CONF_DIR", "/etc/kobra")
+RUN = _where("KOBRA_RUN_DIR", "/run/kobra")
+LOGDIR = _where("KOBRA_LOG_DIR", "/var/log/kobra")
+BASEDIR = USERDIR + "/baseline"
 SLICER = os.path.expanduser("~/.config/AnycubicSlicerNext")
 TOOLS = ["kobra", "kobra-slice", "kobra-3mf", "kobra-print", "kobra-profiles",
          "kobra-dimcal", "kobra-mail-shots", "kobra-watch.py"]
@@ -221,7 +234,7 @@ def probe():
         rc, out, _ = run(["systemctl", "--user", "is-active", unit])
         add("service " + unit, out.strip() == "active", out.strip())
     try:
-        age = time.time() - os.path.getmtime(CFG + "/last_seen.json")
+        age = time.time() - os.path.getmtime(RUN + "/last_seen.json")
         add("logger cache fresh", age < 60, "last_seen.json is %d s old" % age)
     except OSError as e:
         add("logger cache fresh", False, str(e))
