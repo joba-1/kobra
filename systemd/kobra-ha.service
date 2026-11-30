@@ -1,0 +1,14 @@
+[Unit]
+Description=Kobra S1 in Home Assistant (MQTT discovery: status sensors, pause/resume/cancel/photo buttons, camera)
+Documentation=http://job4:8000/wiki/KobraLanControl
+After=network-online.target kobra-logger.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/joachim/bin/kobra-ha
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

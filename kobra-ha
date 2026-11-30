@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""kobra-ha - the Kobra S1 in Home Assistant, over the local MQTT broker.
+
+Runs forever as a user service (kobra-ha.service), next to kobra-logger.
+No connection of its own to the printer: it calls the tools by name.
+
+  status    every KOBRA_HA_POLL_S seconds `kobra status --json` (served from
+            kobra-logger's cache) -> retained JSON on kobra/state; HA reads it
+            through MQTT discovery as sensors (state, job, progress, layer,
+            remaining time, nozzle and bed temperature)
+  buttons   HA presses publish to kobra/cmd:
+              pause / resume       kobra pause / kobra resume
+              cancel               kobra stop --yes
+              photo                kobra snapshot -> kobra/photo (retained
+                                   JPEG; the MQTT camera "Kobra S1 Foto")
+              photo_mail           kobra-mail-shots --shots 1 (mail with one
+                                   frame and the status, via $KOBRA_MAILER)
+  online    kobra/availability online/offline (last will via a retained
+            "offline" on exit; HA greys the entities out)
+
+Settings (environment): KOBRA_HA_BROKER (localhost), KOBRA_HA_PORT (1883),
+KOBRA_HA_USER / KOBRA_HA_PASSWORD (none), KOBRA_HA_POLL_S (10),
+KOBRA_HA_DISCOVERY (homeassistant). Pressing cancel in HA cancels the print
+at once: leave that button unreleased for voice assistants, so a voice
+command has to be confirmed (vox-ops asks once).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BROKER = os.environ.get("KOBRA_HA_BROKER", "localhost")
+PORT = os.environ.get("KOBRA_HA_PORT", "1883")
+USER = os.environ.get("KOBRA_HA_USER", "")
+PASSWORD = os.environ.get("KOBRA_HA_PASSWORD", "")
+POLL_S = float(os.environ.get("KOBRA_HA_POLL_S", "10"))
+DISCOVERY = os.environ.get("KOBRA_HA_DISCOVERY", "homeassistant")
+BIN = os.path.dirname(os.path.realpath(__file__))
+KOBRA = os.path.join(BIN, "kobra")
+MAIL_SHOTS = os.path.join(BIN, "kobra-mail-shots")
+
+BASE = "kobra"
+STATE = BASE + "/state"
+CMD = BASE + "/cmd"
+PHOTO = BASE + "/photo"
+AVAIL = BASE + "/availability"
+NODE = "kobra_s1"
+DEVICE = {"identifiers": [NODE], "name": "Kobra S1", "manufacturer": "Anycubic",
+          "model": "Kobra S1"}
+
+SENSORS = [  # key, name, unit, device_class, icon
+    ("state", "Status", None, None, "mdi:printer-3d"),
+    ("job", "Auftrag", None, None, "mdi:file-cad"),
+    ("job_state", "Auftragsstatus", None, None, "mdi:progress-wrench"),
+    ("progress", "Fortschritt", "%", None, "mdi:progress-check"),
+    ("layer", "Schicht", None, None, "mdi:layers"),
+    ("layers", "Schichten gesamt", None, None, "mdi:layers-triple"),
+    ("remain_min", "Restzeit", "min", "duration", None),
+    ("nozzle", "Düse", "°C", "temperature", None),
+    ("nozzle_target", "Düse Ziel", "°C", "temperature", None),
+    ("bed", "Druckbett", "°C", "temperature", None),
+    ("bed_target", "Druckbett Ziel", "°C", "temperature", None),
+]
+BUTTONS = [  # command, name, icon
+    ("pause", "Pause", "mdi:pause"),
+    ("resume", "Fortsetzen", "mdi:play"),
+    ("cancel", "Druck abbrechen", "mdi:stop"),
+    ("photo", "Foto aufnehmen", "mdi:camera"),
+    ("photo_mail", "Foto per Mail", "mdi:email-outline"),
+]
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
+
+
+def _auth():
+    a = ["-h", BROKER, "-p", PORT]
+    if USER:
+        a += ["-u", USER, "-P", PASSWORD]
+    return a
+
+
+def pub(topic, payload=None, retain=True, file=None):
+    args = ["mosquitto_pub", *_auth(), "-t", topic, "-q", "1"]
+    if retain:
+        args.append("-r")
+    args += ["-f", file] if file else ["-m", payload if payload is not None else ""]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        log("publish %s failed: %s" % (topic, r.stderr.strip()))
+    return r.returncode == 0
+
+
+def discovery():
+    common = {"device": DEVICE, "availability_topic": AVAIL}
+    for key, name, unit, dc, icon in SENSORS:
+        cfg = {**common, "name": name, "unique_id": "%s_%s" % (NODE, key),
+               "state_topic": STATE, "value_template": "{{ value_json.%s }}" % key}
+        if unit:
+            cfg["unit_of_measurement"] = unit
+        if dc:
+            cfg["device_class"] = dc
+        if icon:
+            cfg["icon"] = icon
+        pub("%s/sensor/%s/%s/config" % (DISCOVERY, NODE, key), json.dumps(cfg))
+    for cmd, name, icon in BUTTONS:
+        cfg = {**common, "name": name, "unique_id": "%s_%s" % (NODE, cmd),
+               "command_topic": CMD, "payload_press": cmd, "icon": icon}
+        pub("%s/button/%s/%s/config" % (DISCOVERY, NODE, cmd), json.dumps(cfg))
+    cam = {**common, "name": "Foto", "unique_id": NODE + "_photo", "topic": PHOTO}
+    pub("%s/camera/%s/photo/config" % (DISCOVERY, NODE), json.dumps(cam))
+
+
+def poll_state():
+    r = subprocess.run([KOBRA, "status", "--json"], capture_output=True, text=True,
+                       timeout=60)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def run_cmd(cmd):
+    """One button press; returns a short result for the log."""
+    if cmd in ("pause", "resume"):
+        args = [KOBRA, cmd]
+    elif cmd == "cancel":
+        args = [KOBRA, "stop", "--yes"]
+    elif cmd == "photo":
+        tmp = tempfile.mkdtemp(prefix="kobra-ha-")
+        try:
+            f = os.path.join(tmp, "photo.jpg")
+            r = subprocess.run([KOBRA, "snapshot", f], capture_output=True, text=True,
+                               timeout=120)
+            if r.returncode != 0 or not os.path.exists(f):
+                return "snapshot failed: " + (r.stderr or r.stdout).strip()[-200:]
+            return "photo published" if pub(PHOTO, file=f) else "photo publish failed"
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    elif cmd == "photo_mail":
+        args = [MAIL_SHOTS, "--shots", "1", "--gap", "0", "--label", "Kobra",
+                "--subject", "Kobra S1: Foto auf Anfrage (Home Assistant)"]
+    else:
+        return "unknown command %r" % cmd
+    r = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    return "%s -> exit %s %s" % (" ".join(args[1:]), r.returncode,
+                                 (r.stdout or r.stderr).strip()[-200:])
+
+
+def command_listener(stop):
+    """mosquitto_sub on kobra/cmd; each line is one press. Restarted if the
+    broker goes away. Commands run one at a time (a second press while a
+    snapshot is still being taken waits)."""
+    while not stop.is_set():
+        p = subprocess.Popen(["mosquitto_sub", *_auth(), "-t", CMD, "-q", "1"],
+                             stdout=subprocess.PIPE, text=True)
+        for line in p.stdout:
+            cmd = line.strip()
+            if cmd:
+                log("command %s: %s" % (cmd, run_cmd(cmd)))
+        p.wait()
+        if not stop.is_set():
+            log("command listener ended (exit %s); reconnecting" % p.returncode)
+            time.sleep(5)
+
+
+def main():
+    for tool in ("mosquitto_pub", "mosquitto_sub"):
+        if not shutil.which(tool):
+            sys.exit("%s missing (package mosquitto-clients)" % tool)
+    stop = threading.Event()
+
+    def bye(*_):
+        stop.set()
+        pub(AVAIL, "offline")
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    discovery()
+    threading.Thread(target=command_listener, args=(stop,), daemon=True).start()
+    last, online = None, None
+    while not stop.is_set():
+        st = poll_state()
+        now_online = st is not None
+        if now_online != online:
+            pub(AVAIL, "online" if now_online else "offline")
+            log("printer %s" % ("reachable" if now_online else "not reachable"))
+            online = now_online
+        if st is not None and st != last:
+            pub(STATE, json.dumps(st, ensure_ascii=False))
+            last = st
+        stop.wait(POLL_S)
+
+
+if __name__ == "__main__":
+    main()

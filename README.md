@@ -86,6 +86,11 @@ cp systemd/kobra-logger.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now kobra-logger
 
+# optional: the printer in Home Assistant (local MQTT broker with HA's MQTT integration)
+cp kobra-ha ~/bin/ && chmod +x ~/bin/kobra-ha
+cp systemd/kobra-ha.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now kobra-ha
+
 # a steady plain-MQTT bridge on 127.0.0.1:1884, only for the mosquitto tools.
 # Edit the printer's address in the unit first (the word kobra.job).
 cp systemd/kobra-bridge.service ~/.config/systemd/user/
@@ -140,6 +145,7 @@ Every tool answers `--help`. `kobra help <command>` explains one subcommand in f
 | `kobra-watch.py` | watch one print from start to finish, mail on fault, pause or stall |
 | `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or for another script |
 | `kobra-logger` | systemd user service: log every state change and fault |
+| `kobra-ha` | systemd user service: the printer in Home Assistant over MQTT discovery - status sensors, buttons for pause, resume, cancel, photo and photo by mail, a camera with the last photo |
 | `kobra-dimcal`, `dimcal.scad` | optional: print test rings in a material, measure them, get the size correction for that material (see below) |
 | `kobra-selftest` | record what the printer answers, check it again after an update (read-only) |
 | `systemd/` | user units for `kobra-logger` and `kobra-bridge` |
@@ -182,6 +188,10 @@ variables adjust the defaults, which are those of the author's own setup:
 | `KOBRA_3MF_TEMPLATE` | `kobra-3mf` | a 3mf saved from the slicer for your printer, whose filament and print settings are reused (or pass `--vorlage`) |
 | `KOBRA_OPENSCAD_HOST` | `kobra-dimcal` | render on this host over ssh when OpenSCAD crashes locally |
 | `KOBRA_MAILER` | `kobra-watch.py`, `kobra-mail-shots` | the mail script, default `~/bin/send-mail.py` |
+| `KOBRA_HA_BROKER`, `KOBRA_HA_PORT` | `kobra-ha` | MQTT broker Home Assistant listens to, default `localhost` `1883` |
+| `KOBRA_HA_USER`, `KOBRA_HA_PASSWORD` | `kobra-ha` | broker login, default none |
+| `KOBRA_HA_POLL_S` | `kobra-ha` | seconds between status updates, default 10 |
+| `KOBRA_HA_DISCOVERY` | `kobra-ha` | HA discovery prefix, default `homeassistant` |
 | `KOBRA_SNAPSHOT_DIR` | `kobra-mail-shots` | where the snapshots are kept before they are mailed |
 
 State lives in `~/.config/kobra/`: `conn.json` and the certificates (secret, mode 600),

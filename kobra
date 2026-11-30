@@ -141,6 +141,24 @@ def fmt(d):
     return out
 
 
+def status_json(d):
+    """The fields of `fmt` as a flat dict (kobra status --json): for programs
+    such as kobra-ha that publish them, so they need not parse the text."""
+    t = d.get("temp", {})
+    pr = d.get("project") or {}
+    mode = d.get("print_speed_mode")
+    return {
+        "state": d.get("state"),
+        "nozzle": t.get("curr_nozzle_temp"), "nozzle_target": t.get("target_nozzle_temp"),
+        "bed": t.get("curr_hotbed_temp"), "bed_target": t.get("target_hotbed_temp"),
+        "job": pr.get("filename"), "job_state": pr.get("state"),
+        "progress": pr.get("progress"),
+        "layer": pr.get("curr_layer"), "layers": pr.get("total_layers"),
+        "remain_min": pr.get("remain_time") if pr else None,
+        "speed": SPEED_NAMES.get(mode) if mode is not None else None,
+    }
+
+
 CACHE = os.path.expanduser("~/.config/kobra/last_seen.json")
 # Paired with kobra-logger's POLL_S (currently 2.0) + CACHE_FLUSH_S (1.0) -
 # keep a comfortable margin over their sum or this cache path rarely fires.
@@ -189,7 +207,7 @@ def _live_status():
 
 
 def cmd_status():
-    """kobra status [topic] - one-line summary: state, temperatures, job, ETA.
+    """kobra status [topic|--json] - one-line summary: state, temperatures, job, ETA.
 
     With no topic: served from the cache kobra-logger keeps warm
     (~/.config/kobra/last_seen.json) whenever it is fresher than 5s.
@@ -207,6 +225,12 @@ def cmd_status():
     A generic read-only window into anything the printer broadcasts, not
     just what kobra has a dedicated formatter for.
     """
+    if "--json" in sys.argv[2:]:
+        d = _info_data()
+        if d is None:
+            sys.exit("no reply from printer")
+        print(json.dumps(status_json(d), ensure_ascii=False))
+        return
     topic_arg = sys.argv[2] if len(sys.argv) > 2 else None
     cache = _load_cache()
 
