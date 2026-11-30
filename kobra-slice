@@ -193,6 +193,20 @@ def set_nozzle_temp(d, temp, first_layer_only=False):
                 d[k] = [t]
 
 
+def scale_flow_ratio(d, factor):
+    """Multiply the filament profile's flow ratio by `factor`.
+
+    Returns (old, new). Written as a one-element list like every other
+    filament setting. The slicer prints the ratio it used in the gcode
+    header, which is what main() compares the request against.
+    """
+    cur = d.get("filament_flow_ratio", ["1"])
+    cur = float(cur[0] if isinstance(cur, list) else cur)
+    new = round(cur * factor, 4)
+    d["filament_flow_ratio"] = [str(new)]
+    return cur, new
+
+
 def apply_filament_cooling(d, args):
     """Schichtzeit und Luefter - Schluessel des FILAMENTprofils.
 
@@ -852,6 +866,7 @@ def gcode_info(path):
         "minimum_sparse_infill_area": "min_sparse_area",
         "outer_wall_speed": "outer_wall_speed",
         "nozzle_temperature": "nozzle_temp",
+        "filament_flow_ratio": "flow_ratio",
         "hot_plate_temp": "bed_temp",
         "total layers count": "layers",
     }
@@ -956,6 +971,13 @@ def main():
                          "the course of a print while the first layers were "
                          "fine - too much heat softens the filament above the "
                          "melt zone and the feeder loses its grip.")
+    ap.add_argument("--flow-scale", type=float, default=None, metavar="F",
+                    help="multiply the filament profile's flow ratio by F "
+                         "(1.05 = 5 percent more material). Use it for "
+                         "under-extrusion that shows as gaps between lines "
+                         "or a first layer that will not fuse; the profile "
+                         "value is the starting point, so the result is "
+                         "reported in the summary.")
     ap.add_argument("--also", action="append", default=[], metavar="STL:FILAMENT",
                     help="weiteres Objekt mit eigenem Filament, mehrfach "
                          "moeglich: --also fenster.stl:'joba petg "
@@ -1099,6 +1121,8 @@ def main():
         ap.error("--walls must be >= 0")
     if args.temp is not None and not 150 <= args.temp <= 300:
         ap.error("--temp must be between 150 and 300")
+    if args.flow_scale is not None and not 0.5 <= args.flow_scale <= 1.5:
+        ap.error("--flow-scale must be between 0.5 and 1.5")
     if args.start_speed is not None and not 1 <= args.start_speed <= 300:
         ap.error("--start-speed must be between 1 and 300")
     if args.start_temp is not None and not 150 <= args.start_temp <= 300:
@@ -1168,6 +1192,9 @@ def main():
         fil_src = find_profile("filament", args.filament)
         fil_d = resolve_profile(fil_src, "filament")
         apply_filament_cooling(fil_d, args)
+        flow_from = flow_to = None
+        if args.flow_scale is not None:
+            flow_from, flow_to = scale_flow_ratio(fil_d, args.flow_scale)
         if args.temp is not None:
             set_nozzle_temp(fil_d, args.temp)
         if args.start_temp is not None:
@@ -1320,6 +1347,16 @@ def main():
             else info["bed_temp_gcode"] == int(args.bed_temp))
         info["walls"] = args.walls
         info["temp"] = args.temp
+        # Read back from the gcode header like --temp: a renamed profile key
+        # after a slicer update must not look like a successful override.
+        info["flow_scale"] = args.flow_scale
+        info["flow_profile"] = flow_from
+        try:
+            info["flow_applied"] = (None if args.flow_scale is None
+                                    else abs(float(info.get("flow_ratio"))
+                                             - flow_to) < 0.0006)
+        except (TypeError, ValueError):
+            info["flow_applied"] = False if args.flow_scale is not None else None
         # nozzle_temp is read back out of the finished gcode, so comparing it
         # against the request is a real check, not a restatement. The whole
         # tool works by patching undocumented profile JSON; a renamed key
@@ -1364,6 +1401,13 @@ def main():
             print("kobra-slice: WARNUNG: --temp %d angefordert, im gcode "
                   "steht %s - der Slicer hat die Vorgabe nicht uebernommen"
                   % (args.temp, info.get("nozzle_temp", "?")), file=sys.stderr)
+
+        if info["flow_applied"] is False:
+            print("kobra-slice: WARNUNG: --flow-scale %s angefordert "
+                  "(Profil %s -> %s), im gcode steht %s - der Slicer hat die "
+                  "Vorgabe nicht uebernommen"
+                  % (args.flow_scale, flow_from, flow_to,
+                     info.get("flow_ratio", "?")), file=sys.stderr)
 
         if info.get("start_speed_applied") is False:
             print("kobra-slice: WARNUNG: --start-speed %g angefordert, die "
@@ -1440,6 +1484,12 @@ def main():
                      "" if info["temp"] is None
                      else "  (nozzle set by --temp)" if info["temp_applied"]
                      else "  <- --temp %d NICHT uebernommen" % info["temp"]))
+            if info["flow_scale"] is not None:
+                print("  flow       ratio %s  (profile %s x %s)%s"
+                      % (info.get("flow_ratio", "?"), info["flow_profile"],
+                         info["flow_scale"],
+                         "" if info["flow_applied"]
+                         else "  <- --flow-scale NICHT uebernommen"))
             if foot:
                 print("  placement  centre %s,%s  size %s x %s mm%s"
                       % (foot["cx"], foot["cy"], foot["size_x"], foot["size_y"],

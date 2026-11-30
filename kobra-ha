@@ -12,7 +12,8 @@ No connection of its own to the printer: it calls the tools by name.
               pause / resume       kobra pause / kobra resume
               cancel               kobra stop --yes
               photo                kobra snapshot -> kobra/photo (retained
-                                   JPEG; the MQTT camera "Letztes Foto") and
+                                   JPEG; the MQTT camera "Foto", shown with the
+                                   sensors) and
                                    the time to kobra/photo_time
               photo_mail           kobra-mail-shots: 3 frames ~1 s apart
                                    (--burst) while a job runs, else one
@@ -82,7 +83,7 @@ BUTTONS = [  # command, name, icon
     ("pause", "Pause", "mdi:pause"),
     ("resume", "Fortsetzen", "mdi:play"),
     ("cancel", "Druck abbrechen", "mdi:stop"),
-    ("photo", "Foto aufnehmen (siehe Letztes Foto)", "mdi:camera"),
+    ("photo", "Sensorfoto", "mdi:camera"),
     ("photo_mail", "Foto per Mail", "mdi:email-outline"),
 ]
 
@@ -127,9 +128,9 @@ def discovery():
                "availability": [{"topic": AVAIL}, {"topic": BUTTON_AVAIL + cmd}],
                "availability_mode": "all"}
         pub("%s/button/%s/%s/config" % (DISCOVERY, NODE, cmd), json.dumps(cfg))
-    cam = {**common, "name": "Letztes Foto", "unique_id": NODE + "_photo", "topic": PHOTO}
+    cam = {**common, "name": "Foto", "unique_id": NODE + "_photo", "topic": PHOTO}
     pub("%s/camera/%s/photo/config" % (DISCOVERY, NODE), json.dumps(cam))
-    shot = {"device": DEVICE, "name": "Letztes Foto aufgenommen", "unique_id": NODE + "_photo_time",
+    shot = {"device": DEVICE, "name": "Foto aufgenommen", "unique_id": NODE + "_photo_time",
             "state_topic": PHOTO_TIME, "device_class": "timestamp", "icon": "mdi:camera-timer"}
     pub("%s/sensor/%s/photo_time/config" % (DISCOVERY, NODE), json.dumps(shot))
 

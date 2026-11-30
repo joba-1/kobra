@@ -145,7 +145,7 @@ Every tool answers `--help`. `kobra help <command>` explains one subcommand in f
 | `kobra-watch.py` | watch one print from start to finish, mail on fault, pause or stall |
 | `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or for another script |
 | `kobra-logger` | systemd user service: log every state change and fault |
-| `kobra-ha` | systemd user service: the printer in Home Assistant over MQTT discovery - status sensors, buttons for pause, resume, cancel (each only available when it makes sense), photo and photo by mail (3 photos about 1 s apart while a job runs, else one), a camera "Letztes Foto" with the time it was taken |
+| `kobra-ha` | systemd user service: the printer in Home Assistant over MQTT discovery - status sensors, buttons for pause, resume, cancel (each only available when it makes sense), photo and photo by mail (3 photos about 1 s apart while a job runs, else one), a camera "Foto" (button "Sensorfoto") with the time it was taken ("Foto aufgenommen") |
 | `kobra-dimcal`, `dimcal.scad` | optional: print test rings in a material, measure them, get the size correction for that material (see below) |
 | `kobra-selftest` | record what the printer answers, check it again after an update (read-only) |
 | `systemd/` | user units for `kobra-logger` and `kobra-bridge` |
