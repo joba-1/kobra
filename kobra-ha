@@ -12,9 +12,14 @@ No connection of its own to the printer: it calls the tools by name.
               pause / resume       kobra pause / kobra resume
               cancel               kobra stop --yes
               photo                kobra snapshot -> kobra/photo (retained
-                                   JPEG; the MQTT camera "Kobra S1 Foto")
-              photo_mail           kobra-mail-shots --shots 1 (mail with one
-                                   frame and the status, via $KOBRA_MAILER)
+                                   JPEG; the MQTT camera "Letztes Foto") and
+                                   the time to kobra/photo_time
+              photo_mail           kobra-mail-shots: a series of 3 frames
+                                   (KOBRA_HA_SERIES_GAP_S apart) while a job
+                                   runs, else one frame, with the status
+            Each button is only available when it makes sense (kobra/avail/
+            <cmd>): pause while a job runs, resume while it is paused,
+            cancel while there is a job; HA greys the others out.
   online    kobra/availability online/offline (last will via a retained
             "offline" on exit; HA greys the entities out)
 
@@ -40,6 +45,7 @@ PORT = os.environ.get("KOBRA_HA_PORT", "1883")
 USER = os.environ.get("KOBRA_HA_USER", "")
 PASSWORD = os.environ.get("KOBRA_HA_PASSWORD", "")
 POLL_S = float(os.environ.get("KOBRA_HA_POLL_S", "10"))
+SERIES_GAP_S = os.environ.get("KOBRA_HA_SERIES_GAP_S", "30")
 DISCOVERY = os.environ.get("KOBRA_HA_DISCOVERY", "homeassistant")
 BIN = os.path.dirname(os.path.realpath(__file__))
 KOBRA = os.path.join(BIN, "kobra")
@@ -50,6 +56,12 @@ STATE = BASE + "/state"
 CMD = BASE + "/cmd"
 PHOTO = BASE + "/photo"
 AVAIL = BASE + "/availability"
+PHOTO_TIME = BASE + "/photo_time"
+BUTTON_AVAIL = BASE + "/avail/"
+# job_state values seen in events.jsonl: a job runs / is paused
+RUNNING = {"printing", "preheating", "auto_leveling", "flow_calibrating", "resuming",
+           "resumed", "updated"}
+PAUSED = {"paused", "pausing"}
 NODE = "kobra_s1"
 DEVICE = {"identifiers": [NODE], "name": "Kobra S1", "manufacturer": "Anycubic",
           "model": "Kobra S1"}
@@ -71,7 +83,7 @@ BUTTONS = [  # command, name, icon
     ("pause", "Pause", "mdi:pause"),
     ("resume", "Fortsetzen", "mdi:play"),
     ("cancel", "Druck abbrechen", "mdi:stop"),
-    ("photo", "Foto aufnehmen", "mdi:camera"),
+    ("photo", "Foto aufnehmen (siehe Letztes Foto)", "mdi:camera"),
     ("photo_mail", "Foto per Mail", "mdi:email-outline"),
 ]
 
@@ -111,11 +123,40 @@ def discovery():
             cfg["icon"] = icon
         pub("%s/sensor/%s/%s/config" % (DISCOVERY, NODE, key), json.dumps(cfg))
     for cmd, name, icon in BUTTONS:
-        cfg = {**common, "name": name, "unique_id": "%s_%s" % (NODE, cmd),
-               "command_topic": CMD, "payload_press": cmd, "icon": icon}
+        cfg = {"device": DEVICE, "name": name, "unique_id": "%s_%s" % (NODE, cmd),
+               "command_topic": CMD, "payload_press": cmd, "icon": icon,
+               "availability": [{"topic": AVAIL}, {"topic": BUTTON_AVAIL + cmd}],
+               "availability_mode": "all"}
         pub("%s/button/%s/%s/config" % (DISCOVERY, NODE, cmd), json.dumps(cfg))
-    cam = {**common, "name": "Foto", "unique_id": NODE + "_photo", "topic": PHOTO}
+    cam = {**common, "name": "Letztes Foto", "unique_id": NODE + "_photo", "topic": PHOTO}
     pub("%s/camera/%s/photo/config" % (DISCOVERY, NODE), json.dumps(cam))
+    shot = {"device": DEVICE, "name": "Letztes Foto aufgenommen", "unique_id": NODE + "_photo_time",
+            "state_topic": PHOTO_TIME, "device_class": "timestamp", "icon": "mdi:camera-timer"}
+    pub("%s/sensor/%s/photo_time/config" % (DISCOVERY, NODE), json.dumps(shot))
+
+
+def job_phase(st):
+    """'running', 'paused', 'idle' (no job) or 'other' (stopping, unknown)."""
+    if not st or st.get("state") == "free":
+        return "idle"
+    js = st.get("job_state")
+    if js in RUNNING:
+        return "running"
+    if js in PAUSED:
+        return "paused"
+    return "other" if js else "idle"
+
+
+def button_availability(st):
+    phase = job_phase(st)
+    has_job = phase in ("running", "paused")
+    return {"pause": phase == "running", "resume": phase == "paused", "cancel": has_job,
+            "photo": True, "photo_mail": True}
+
+
+def publish_availability(st):
+    for cmd, ok in button_availability(st).items():
+        pub(BUTTON_AVAIL + cmd, "online" if ok else "offline")
 
 
 def poll_state():
@@ -143,12 +184,19 @@ def run_cmd(cmd):
                                timeout=120)
             if r.returncode != 0 or not os.path.exists(f):
                 return "snapshot failed: " + (r.stderr or r.stdout).strip()[-200:]
-            return "photo published" if pub(PHOTO, file=f) else "photo publish failed"
+            if not pub(PHOTO, file=f):
+                return "photo publish failed"
+            pub(PHOTO_TIME, time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+            return "photo published"
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     elif cmd == "photo_mail":
-        args = [MAIL_SHOTS, "--shots", "1", "--gap", "0", "--label", "Kobra",
-                "--subject", "Kobra S1: Foto auf Anfrage (Home Assistant)"]
+        if job_phase(poll_state()) == "running":
+            args = [MAIL_SHOTS, "--shots", "3", "--gap", SERIES_GAP_S, "--label", "Kobra",
+                    "--subject", "Kobra S1: 3 Fotos vom laufenden Druck (Home Assistant)"]
+        else:
+            args = [MAIL_SHOTS, "--shots", "1", "--gap", "0", "--label", "Kobra",
+                    "--subject", "Kobra S1: Foto auf Anfrage (Home Assistant)"]
     else:
         return "unknown command %r" % cmd
     r = subprocess.run(args, capture_output=True, text=True, timeout=300)
@@ -165,7 +213,11 @@ def command_listener(stop):
                              stdout=subprocess.PIPE, text=True)
         for line in p.stdout:
             cmd = line.strip()
-            if cmd:
+            if cmd == "photo_mail":
+                # a series takes ~1.5 min: pause / cancel must not wait for it
+                threading.Thread(target=lambda c=cmd: log("command %s: %s" % (c, run_cmd(c))),
+                                 daemon=True).start()
+            elif cmd:
                 log("command %s: %s" % (cmd, run_cmd(cmd)))
         p.wait()
         if not stop.is_set():
@@ -198,6 +250,8 @@ def main():
             online = now_online
         if st is not None and st != last:
             pub(STATE, json.dumps(st, ensure_ascii=False))
+            if last is None or job_phase(st) != job_phase(last):
+                publish_availability(st)
             last = st
         stop.wait(POLL_S)
 
