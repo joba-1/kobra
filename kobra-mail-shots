@@ -24,6 +24,9 @@ $PROG - mail chamber snapshots of the running print
   --at-layer N    wait until the layer counter reaches N, then shoot
   --shots N       how many frames (default 4)
   --gap SEC       seconds between frames (default 45)
+  --burst         take the frames from one stream read, ~1 s apart
+                  (kobra snapshot --series): the moving head is out of the
+                  way on at least one; --gap is ignored
   --label TEXT    name of the job, used in log and subject (default Kobra)
   --subject TEXT  full mail subject, overrides the generated one
   --note TEXT     extra line at the top of the mail body
@@ -34,13 +37,14 @@ still running. Exits 0 when there was nothing to report.
 EOF
 }
 
-DELAY=0; LAYER=; SHOTS=4; GAP=45; LABEL=Kobra; SUBJECT=; NOTE=
+DELAY=0; LAYER=; SHOTS=4; GAP=45; LABEL=Kobra; SUBJECT=; NOTE=; BURST=
 while [ $# -gt 0 ]; do
     case $1 in
         --in)       DELAY=$2;   shift 2 ;;
         --at-layer) LAYER=$2;   shift 2 ;;
         --shots)    SHOTS=$2;   shift 2 ;;
         --gap)      GAP=$2;     shift 2 ;;
+        --burst)    BURST=1;    shift ;;
         --label)    LABEL=$2;   shift 2 ;;
         --subject)  SUBJECT=$2; shift 2 ;;
         --note)     NOTE=$2;    shift 2 ;;
@@ -85,7 +89,20 @@ fi
 
 mkdir -p "$S"
 att=(); ok=0
+if [ -n "$BURST" ] && [ "$SHOTS" -gt 1 ]; then
+    f=$S/kobra-$(date +%Y%m%d-%H%M%S).jpg
+    if kobra snapshot --series "$SHOTS" "$f" >/dev/null 2>&1; then
+        for i in $(seq 1 "$SHOTS"); do
+            g=${f%.jpg}-$i.jpg
+            [ -s "$g" ] && { att+=(--attach "$g"); ok=$((ok+1)); say "ok $g"; }
+        done
+    else
+        say "Serie fehlgeschlagen"
+    fi
+    SHOTS_DONE=1
+fi
 for i in $(seq 1 "$SHOTS"); do
+    [ -n "${SHOTS_DONE:-}" ] && break
     f=$S/kobra-$(date +%Y%m%d-%H%M%S)-$i.jpg
     if kobra snapshot "$f" >/dev/null 2>&1 && [ -s "$f" ]; then
         att+=(--attach "$f"); ok=$((ok+1)); say "ok $f"
@@ -102,7 +119,7 @@ if [ "$was_running" = 1 ] && printf '%s' "$st" | grep -q '^printer: free'; then
 fi
 
 { [ -n "$NOTE" ] && { echo "$NOTE"; echo; }
-  echo "$ok von $SHOTS Aufnahmen, je ${GAP}s auseinander."
+  if [ -n "$BURST" ] && [ "$SHOTS" -gt 1 ]; then echo "$ok von $SHOTS Aufnahmen, je etwa 1 s auseinander."; else echo "$ok von $SHOTS Aufnahmen, je ${GAP}s auseinander."; fi
   [ -n "$hinweis" ] && { echo; echo "$hinweis"; }
   echo; echo "$st"
 } | "${KOBRA_MAILER:-$HOME/bin/send-mail.py}" ${att[@]+"${att[@]}"} \

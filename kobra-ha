@@ -14,9 +14,9 @@ No connection of its own to the printer: it calls the tools by name.
               photo                kobra snapshot -> kobra/photo (retained
                                    JPEG; the MQTT camera "Letztes Foto") and
                                    the time to kobra/photo_time
-              photo_mail           kobra-mail-shots: a series of 3 frames
-                                   (KOBRA_HA_SERIES_GAP_S apart) while a job
-                                   runs, else one frame, with the status
+              photo_mail           kobra-mail-shots: 3 frames ~1 s apart
+                                   (--burst) while a job runs, else one
+                                   frame, with the status
             Each button is only available when it makes sense (kobra/avail/
             <cmd>): pause while a job runs, resume while it is paused,
             cancel while there is a job; HA greys the others out.
@@ -45,7 +45,6 @@ PORT = os.environ.get("KOBRA_HA_PORT", "1883")
 USER = os.environ.get("KOBRA_HA_USER", "")
 PASSWORD = os.environ.get("KOBRA_HA_PASSWORD", "")
 POLL_S = float(os.environ.get("KOBRA_HA_POLL_S", "10"))
-SERIES_GAP_S = os.environ.get("KOBRA_HA_SERIES_GAP_S", "30")
 DISCOVERY = os.environ.get("KOBRA_HA_DISCOVERY", "homeassistant")
 BIN = os.path.dirname(os.path.realpath(__file__))
 KOBRA = os.path.join(BIN, "kobra")
@@ -192,7 +191,7 @@ def run_cmd(cmd):
             shutil.rmtree(tmp, ignore_errors=True)
     elif cmd == "photo_mail":
         if job_phase(poll_state()) == "running":
-            args = [MAIL_SHOTS, "--shots", "3", "--gap", SERIES_GAP_S, "--label", "Kobra",
+            args = [MAIL_SHOTS, "--shots", "3", "--burst", "--label", "Kobra",
                     "--subject", "Kobra S1: 3 Fotos vom laufenden Druck (Home Assistant)"]
         else:
             args = [MAIL_SHOTS, "--shots", "1", "--gap", "0", "--label", "Kobra",

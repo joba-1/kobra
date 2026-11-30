@@ -543,12 +543,15 @@ def with_camera(fn):
     not reliable enough to skip it on - guessing "already on" wrongly used to
     mean the frame grab ran against a camera that was never started.
     """
-    was_on = camera_is_on()
+    # Short probe (1 x 1 s instead of 3 x 2 s): with the camera off every try
+    # waits its full timeout, which was 8 of a snapshot's 14 s. A wrong "off"
+    # only means the camera is switched off again afterwards.
+    was_on = camera_is_on(timeout=1.0, tries=1)
     st = _video("startCapture")
     if st not in ("initSuccess", "pushing"):
         sys.exit("could not start the camera (state: %s)" % st)
     if not was_on:
-        time.sleep(2)  # let the encoder emit a keyframe
+        time.sleep(0.5)  # ffmpeg itself waits for the first keyframe (~3 s)
     try:
         return fn()
     finally:
@@ -621,10 +624,16 @@ def cmd_stream():
 # the stream is not coming and another attempt would only stall the caller.
 SNAP_BUDGET = 45           # seconds for the whole grab, retries included
 SNAP_RETRY_GAP = 2
+SERIES_PTS_GAP = 0.4      # stream seconds between frames of --series (~1 s real)
 
 
 def cmd_snapshot():
-    """kobra snapshot [file.jpg] - grab one frame from the live stream.
+    """kobra snapshot [--series N] [file.jpg] - grab one frame (or N) from the live stream.
+
+    --series N: N frames from one stream read, about a second apart in real
+    time (file-1.jpg ... file-N.jpg) - so the moving print head is out of the
+    way on at least one of them. One frame takes ~3 s (the wait for a
+    keyframe), each further one ~1 s.
 
     Leaves the camera in whatever state it was in beforehand, and retries a
     few times before giving up.
@@ -639,23 +648,41 @@ def cmd_snapshot():
     The stream serves several readers at once, so a snapshot does not disturb
     anyone already watching in the slicer or in VLC.
     """
-    out = (sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("-")
+    args = sys.argv[2:]
+    series = 1
+    if "--series" in args:
+        i = args.index("--series")
+        series = max(1, int(args[i + 1]))
+        del args[i:i + 2]
+    out = (args[0] if args and not args[0].startswith("-")
            else time.strftime("kobra-%Y%m%d-%H%M%S.jpg"))
+    base, ext = os.path.splitext(out)
+    outs = [out] if series == 1 else ["%s-%d%s" % (base, k, ext or ".jpg")
+                                      for k in range(1, series + 1)]
 
     def attempt(budget):
         """(ok, timed_out) for one ffmpeg run inside `budget` seconds."""
-        p = subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-y", "-i", STREAM_URL,
-             "-frames:v", "1", "-q:v", "2", out],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # A small probe: the default (5 s / 5 MB of analysis) made one frame
+        # take ~14 s instead of ~3 s.
+        cmd = ["ffmpeg", "-v", "error", "-y", "-probesize", "32768",
+               "-analyzeduration", "0", "-i", STREAM_URL]
+        if series > 1:
+            # The camera stamps 10 fps but delivers ~4: frames 0.4 s apart by
+            # timestamp are ~1 s apart in real time.
+            cmd += ["-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,%s)'"
+                    % SERIES_PTS_GAP, "-fps_mode", "vfr", "-frames:v", str(series),
+                    "-q:v", "2", "%s-%%d%s" % (base, ext or ".jpg")]
+        else:
+            cmd += ["-frames:v", "1", "-q:v", "2", out]
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             p.wait(timeout=budget)
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
             return False, True
-        ok = (p.returncode == 0 and os.path.exists(out)
-              and os.path.getsize(out) > 0)
+        ok = p.returncode == 0 and all(
+            os.path.exists(f) and os.path.getsize(f) > 0 for f in outs)
         return ok, False
 
     def grab():
@@ -668,9 +695,10 @@ def cmd_snapshot():
             tries += 1
             ok, timed_out = attempt(left)
             if ok:
-                print("%s (%d bytes)%s"
-                      % (out, os.path.getsize(out),
-                         "" if tries == 1 else "  [Versuch %d]" % tries))
+                for f in outs:
+                    print("%s (%d bytes)%s"
+                          % (f, os.path.getsize(f),
+                             "" if tries == 1 else "  [Versuch %d]" % tries))
                 return
             if timed_out:
                 break

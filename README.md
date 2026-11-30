@@ -145,7 +145,7 @@ Every tool answers `--help`. `kobra help <command>` explains one subcommand in f
 | `kobra-watch.py` | watch one print from start to finish, mail on fault, pause or stall |
 | `kobra-mail-shots` | mail a few chamber snapshots, ad hoc or for another script |
 | `kobra-logger` | systemd user service: log every state change and fault |
-| `kobra-ha` | systemd user service: the printer in Home Assistant over MQTT discovery - status sensors, buttons for pause, resume, cancel (each only available when it makes sense), photo and photo by mail (a series of 3 while a job runs, else one), a camera "Letztes Foto" with the time it was taken |
+| `kobra-ha` | systemd user service: the printer in Home Assistant over MQTT discovery - status sensors, buttons for pause, resume, cancel (each only available when it makes sense), photo and photo by mail (3 photos about 1 s apart while a job runs, else one), a camera "Letztes Foto" with the time it was taken |
 | `kobra-dimcal`, `dimcal.scad` | optional: print test rings in a material, measure them, get the size correction for that material (see below) |
 | `kobra-selftest` | record what the printer answers, check it again after an update (read-only) |
 | `systemd/` | user units for `kobra-logger` and `kobra-bridge` |
@@ -192,7 +192,6 @@ variables adjust the defaults, which are those of the author's own setup:
 | `KOBRA_HA_USER`, `KOBRA_HA_PASSWORD` | `kobra-ha` | broker login, default none |
 | `KOBRA_HA_POLL_S` | `kobra-ha` | seconds between status updates, default 10 |
 | `KOBRA_HA_DISCOVERY` | `kobra-ha` | HA discovery prefix, default `homeassistant` |
-| `KOBRA_HA_SERIES_GAP_S` | `kobra-ha` | seconds between the 3 photos of "Foto per Mail" while a job runs, default 30 |
 | `KOBRA_SNAPSHOT_DIR` | `kobra-mail-shots` | where the snapshots are kept before they are mailed |
 
 State lives in `~/.config/kobra/`: `conn.json` and the certificates (secret, mode 600),
