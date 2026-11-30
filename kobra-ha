@@ -31,6 +31,7 @@ at once: leave that button unreleased for voice assistants, so a voice
 command has to be confirmed (vox-ops asks once).
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -99,13 +100,13 @@ def _auth():
     return a
 
 
-def pub(topic, payload=None, retain=True, file=None):
+def pub(topic, payload=None, retain=True, file=None, quiet=False):
     args = ["mosquitto_pub", *_auth(), "-t", topic, "-q", "1"]
     if retain:
         args.append("-r")
     args += ["-f", file] if file else ["-m", payload if payload is not None else ""]
     r = subprocess.run(args, capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
+    if r.returncode != 0 and not quiet:
         log("publish %s failed: %s" % (topic, r.stderr.strip()))
     return r.returncode == 0
 
@@ -209,7 +210,11 @@ def command_listener(stop):
     broker goes away. Commands run one at a time (a second press while a
     snapshot is still being taken waits)."""
     while not stop.is_set():
-        p = subprocess.Popen(["mosquitto_sub", *_auth(), "-t", CMD, "-q", "1"],
+        # The broker publishes "offline" for us if this connection drops
+        # (service stopped, crash, host gone): HA greys the entities out.
+        p = subprocess.Popen(["mosquitto_sub", *_auth(), "-t", CMD, "-q", "1",
+                              "--will-topic", AVAIL, "--will-payload", "offline",
+                              "--will-retain", "--will-qos", "1"],
                              stdout=subprocess.PIPE, text=True)
         for line in p.stdout:
             cmd = line.strip()
@@ -233,7 +238,9 @@ def main():
 
     def bye(*_):
         stop.set()
-        pub(AVAIL, "offline")
+        # best effort; the listener's last will says the same if this fails
+        with contextlib.suppress(Exception):
+            pub(AVAIL, "offline", quiet=True)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, bye)
@@ -246,7 +253,10 @@ def main():
         now_online = st is not None
         if now_online != online:
             pub(AVAIL, "online" if now_online else "offline")
-            log("printer %s" % ("reachable" if now_online else "not reachable"))
+            # Not an error: the printer is often switched off. HA shows its
+            # entities as unavailable until it answers again.
+            log("printer %s" % ("reachable" if now_online
+                                else "off or not reachable - entities unavailable"))
             online = now_online
         if st is not None and st != last:
             pub(STATE, json.dumps(st, ensure_ascii=False))
