@@ -42,15 +42,17 @@ USERS = os.path.expanduser(os.environ.get("KOBRA_PROFILE_DIR")
                                else "~/.config/AnycubicSlicerNext/user"))
 # Default machine profile; set KOBRA_MACHINE to the name of your own.
 MACHINE_DEFAULT = os.environ.get(
-    "KOBRA_MACHINE", "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.10")
+    "KOBRA_MACHINE", "Anycubic Kobra S1 0.4 nozzle - joba hardened z+0.15")
+
+# House defaults for the first layer and the z-offset, decided 2026-12-03 on
+# the copper hotend after plate 2 of the plant labels came out "perfekt"
+# (printlog 20261202-1132-pflanzenschilder-platte2). The machine profile's own
+# z_offset (its name says z+0.10) is overridden by this default.
+Z_OFFSET_DEFAULT = float(os.environ.get("KOBRA_Z_OFFSET", "0.15"))
+START_SPEED_DEFAULT = float(os.environ.get("KOBRA_START_SPEED", "20"))
+COLOR_SPEED_DEFAULT = float(os.environ.get("KOBRA_COLOR_SPEED", "10"))
 
 PLATE = 250.0
-# The bed's residual high spot after the Kapton shim, located 2026-09-05: a
-# 60 mm circle inset roughly 20 mm from the left and back edges. A first layer
-# printed there comes out squashed and smeared. Lowering --z-offset does not
-# help, because the rest of the plate is already marginally too high - the only
-# cure is to put the part somewhere else, which is what --center is for.
-BUMP_X, BUMP_Y, BUMP_R = 50.0, 200.0, 30.0
 # The process profile lists compatible_printers by this exact name, so the
 # merged machine must be handed to the slicer under it whatever the user
 # profile is called - otherwise: "process not compatible with printer".
@@ -514,6 +516,23 @@ def build_process(args, workdir):
         for k in ("initial_layer_speed", "initial_layer_infill_speed"):
             d[k] = str(args.start_speed)
 
+    if args.tower:
+        # Prime tower position for multi-material plates. The 3mf's own
+        # project settings do not count: --load-settings replaces them with
+        # this process profile. Rotation stays 0 because the slicer's
+        # conflict check uses the UNROTATED box while it prints the rotated
+        # one (found 2026-12-02: "slicing result conflict" at 90 deg). Brim 1
+        # and a rectangular wall keep the footprint predictable: 15 mm wide
+        # gives about 17 x 15 mm on the plate, depth is ~13 mm whatever the
+        # width.
+        d["wipe_tower_x"] = ["%g" % args.tower[0]]
+        d["wipe_tower_y"] = ["%g" % args.tower[1]]
+        if len(args.tower) > 2:
+            d["prime_tower_width"] = "%g" % args.tower[2]
+        d["wipe_tower_rotation_angle"] = "0"
+        d["prime_tower_brim_width"] = "1"
+        d["wipe_tower_wall_type"] = "rectangle"
+
     out = os.path.join(workdir, "process.json")
     json.dump(d, open(out, "w"), indent=1)
     return base, out, capped
@@ -581,42 +600,18 @@ def stl_translate_to(src, dst, cx, cy):
     return dx, dy, (min(nxs), max(nxs), min(nys), max(nys))
 
 
-def _seg_in_circle(ax, ay, bx, by, cx, cy, r):
-    """Length of the segment (ax,ay)-(bx,by) that lies inside the circle."""
-    dx, dy = bx - ax, by - ay
-    a = dx * dx + dy * dy
-    if a <= 0.0:
-        return 0.0
-    fx, fy = ax - cx, ay - cy
-    b = 2.0 * (fx * dx + fy * dy)
-    c = fx * fx + fy * fy - r * r
-    disc = b * b - 4.0 * a * c
-    if disc <= 0.0:
-        return 0.0
-    root = math.sqrt(disc)
-    t1 = max(0.0, (-b - root) / (2.0 * a))
-    t2 = min(1.0, (-b + root) / (2.0 * a))
-    return (t2 - t1) * math.sqrt(a) if t2 > t1 else 0.0
-
-
 def gcode_footprint(path):
-    """Where the part landed, and how much first layer sits in the bed's bump.
+    """Where the part landed: the model XY bounding box over every layer.
 
-    Two questions, one pass, and they need different data:
-
-     * The **model** XY bounding box, over every layer. That is what --center
-       moves, so it is what the placement check has to compare against. Taking
-       the first layer instead would misjudge any part whose base is not
-       centred under its bounding box - a cone, a chamfered part, an L-bracket
-       - and report a correctly placed slice as "not applied".
-     * The **first layer**, for the bump, measured as extruded *length* inside
-       the circle. Counting move endpoints instead reads "clear" whenever a
-       single long extrusion crosses the region with both ends outside it -
-       measured on a real slice, six such segments laid 128 mm of filament
-       through the bump while the endpoint count reported none.
+    That is what --center moves, so it is what the placement check has to
+    compare against. Taking the first layer instead would misjudge any part
+    whose base is not centred under its bounding box - a cone, a chamfered
+    part, an L-bracket - and report a correctly placed slice as "not applied".
+    (Until 2026-12-03 this also measured the first layer inside the bed's
+    back-left bump; the plate is level now and that check is gone.)
 
     Purge moves are excluded by their Y: the purge line sits at Y=255, beyond
-    the 250 mm printable area, and would otherwise dominate both answers.
+    the 250 mm printable area, and would otherwise dominate the answer.
     """
     try:
         with open(path, "rb") as fh:
@@ -626,16 +621,11 @@ def gcode_footprint(path):
     marks = [i for i, l in enumerate(text) if l.startswith(";LAYER_CHANGE")]
     if not marks:
         return None
-    # A single-layer print - every bed test and first-layer calibration - has
-    # exactly one marker. Ending the first layer at EOF rather than giving up
-    # keeps the bump check working for precisely the prints used to measure it.
-    l1_end = marks[1] if len(marks) > 1 else len(text)
 
     num = re.compile(r"([XYE])(-?[\d.]+)")
     x = y = None
     xs, ys = [], []
-    l1_len = bump_len = 0.0
-    for i, line in enumerate(text[marks[0]:], marks[0]):
+    for line in text[marks[0]:]:
         if not line.startswith("G1 "):
             continue
         d = dict((m.group(1), float(m.group(2))) for m in num.finditer(line))
@@ -646,20 +636,13 @@ def gcode_footprint(path):
             ys.append(ny)
             xs.append(x)
             ys.append(y)
-            if i < l1_end:
-                l1_len += math.hypot(nx - x, ny - y)
-                bump_len += _seg_in_circle(x, y, nx, ny,
-                                           BUMP_X, BUMP_Y, BUMP_R)
         x, y = nx, ny
     if not xs:
         return None
     return {"cx": round((min(xs) + max(xs)) / 2.0, 1),
             "cy": round((min(ys) + max(ys)) / 2.0, 1),
             "size_x": round(max(xs) - min(xs), 1),
-            "size_y": round(max(ys) - min(ys), 1),
-            "l1_mm": round(l1_len, 1),
-            "bump_mm": round(bump_len, 1),
-            "bump_pct": round(100.0 * bump_len / l1_len, 1) if l1_len else 0.0}
+            "size_y": round(max(ys) - min(ys), 1)}
 
 
 def slow_start(path, layers, speed=None, temp=None, base_temp=None):
@@ -728,7 +711,7 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
                 touched += 1
             continue
         if (limit and 1 <= layer <= layers and line.startswith("G1 ")
-                and (re.search(r"\bE-?\d", line) or bare_f.match(line))):
+                and (re.search(r"\bE-?\.?\d", line) or bare_f.match(line))):
             line, hit = cap(line)
             capped += hit
         out.append(line)
@@ -752,6 +735,133 @@ def slow_start(path, layers, speed=None, temp=None, base_temp=None):
     with open(path, "w") as fh:
         fh.write("\n".join(out))
     return touched, capped
+
+
+def color_speed(path, speed):
+    """Cap the speed of every filament except the one the job starts with.
+
+    The house standard since 2026-12-03 (plant labels: a white base, black
+    lettering in the last two layers): the second colour runs at 10 mm/s so
+    thin letters land cleanly on the layer below. The slicer has no key for
+    "speed per filament", so - like slow_start() - this is done on the
+    finished gcode.
+
+    Scope: extruding moves while a tool other than the first `T<n>` of the
+    file is active, from layer 1 on, outside the prime tower and outside
+    Custom blocks. Retractions keep their speed. The feedrate is sticky, so
+    a capped extrusion gets an explicit F, a bare `G1 F` in scope is capped,
+    and the first extrusion OUT of scope that would inherit the capped rate
+    gets the file's own rate back (otherwise the tower would crawl too).
+
+    Returns {"tools", "layers", "capped", "max"}; "max" is the replayed
+    sticky-F maximum over the in-scope extrusion, not a count of F values.
+    """
+    res = {"tools": [], "layers": 0, "capped": 0, "max": None}
+    if not speed:
+        return res
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().split("\n")
+    tool_re = re.compile(r"^T(\d+)\b")
+    order = [int(m.group(1)) for m in map(tool_re.match, lines) if m]
+    if len(set(order)) < 2:
+        return res
+    # The base is the tool that prints the first model layer - not the first
+    # T in the file: the start gcode may select another tool before the
+    # print begins (seen on a 3mf with the base in slot 3).
+    f_re = re.compile(r"\bF(\d+(?:\.\d+)?)")
+    base, tool, typ, layer = order[0], None, None, 0
+    for line in lines:
+        m = tool_re.match(line)
+        if m:
+            tool = int(m.group(1))
+        elif line.startswith(";LAYER_CHANGE"):
+            layer += 1
+        elif line.startswith(";TYPE:"):
+            typ = line[6:].strip()
+        elif (layer >= 1 and line.startswith("G1 ") and tool is not None
+              and typ and "tower" not in typ.lower() and typ != "Custom"
+              and re.search(r"\bE\.?\d", line.split(";", 1)[0])):
+            base = tool
+            break
+    limit = int(round(speed * 60))
+    tool = typ = None
+    layer = 0
+    f_file = f_eff = None          # what the slicer meant / what runs
+    layers = set()
+    out = []
+
+    def with_f(line, body, mf, value):
+        if mf:
+            return line[:mf.start()] + "F%d" % value + line[mf.end():]
+        return body.rstrip() + " F%d" % value + line[len(body):]
+
+    for line in lines:
+        m = tool_re.match(line)
+        if m:
+            tool = int(m.group(1))
+        elif line.startswith(";LAYER_CHANGE"):
+            layer += 1
+        elif line.startswith(";TYPE:"):
+            typ = line[6:].strip()
+        elif line.startswith(("G1 ", "G0 ")):
+            body = line.split(";", 1)[0]
+            mf = f_re.search(body)
+            if mf:
+                f_file = float(mf.group(1))
+            xy = re.search(r"\b[XY]-?\d", body)
+            extr = bool(xy and re.search(r"\bE\.?\d", body))
+            bare = bool(mf and not re.search(r"\b[XYZE]-?\.?\d", body))
+            scope = (tool is not None and tool != base and layer >= 1
+                     and typ and "tower" not in typ.lower()
+                     and typ != "Custom")
+            if scope and (extr or bare):
+                if mf:
+                    if f_file > limit:
+                        line = with_f(line, body, mf, limit)
+                        res["capped"] += 1
+                    f_eff = min(f_file, limit)
+                elif f_eff is None or f_eff > limit:
+                    line = with_f(line, body, None, limit)
+                    f_eff = limit
+                    res["capped"] += 1
+                if extr:
+                    layers.add(layer)
+                    if tool not in res["tools"]:
+                        res["tools"].append(tool)
+            elif mf:
+                f_eff = f_file
+            elif extr and f_file and f_eff != f_file:
+                line = with_f(line, body, None, int(f_file))
+                f_eff = f_file
+        out.append(line)
+    with open(path, "w") as fh:
+        fh.write("\n".join(out))
+    res["layers"] = len(layers)
+
+    # Read back with sticky-F semantics, as the firmware does.
+    tool = typ = f = None
+    layer = 0
+    fastest = 0.0
+    for line in out:
+        m = tool_re.match(line)
+        if m:
+            tool = int(m.group(1))
+        elif line.startswith(";LAYER_CHANGE"):
+            layer += 1
+        elif line.startswith(";TYPE:"):
+            typ = line[6:].strip()
+        elif line.startswith(("G1 ", "G0 ")):
+            body = line.split(";", 1)[0]
+            mf = f_re.search(body)
+            if mf:
+                f = float(mf.group(1))
+            if (tool is not None and tool != base and layer >= 1 and typ
+                    and "tower" not in typ.lower() and typ != "Custom"
+                    and re.search(r"\b[XY]-?\d", body)
+                    and re.search(r"\bE\.?\d", body) and f):
+                fastest = max(fastest, f / 60.0)
+    res["max"] = round(fastest, 1) if fastest else None
+    return res
 
 
 def start_layer_speed(path, layers):
@@ -913,14 +1023,14 @@ def main():
                          "temp is 0 - i.e. an UNHEATED bed")
     ap.add_argument("--machine", default=MACHINE_DEFAULT,
                     help="machine profile substring (carries z_offset)")
-    ap.add_argument("--z-offset", type=float, default=0.10,
-                    help="nozzle height for layer 1 in mm (default 0.10). "
-                         "0.15 let a 205 mm ring come off the plate mid-print "
-                         "on 2026-09-05; 0.10 is what the two prints that "
-                         "did work were sliced with - the pressfit rings and "
-                         "the WallboxDeckel. 0 smears and clogs the purge, "
-                         "0.35 will not adhere. Also shifts the hardcoded "
-                         "purge line.")
+    ap.add_argument("--z-offset", type=float, default=Z_OFFSET_DEFAULT,
+                    help="nozzle height for layer 1 in mm (default %(default)s, "
+                         "env KOBRA_Z_OFFSET). House value since 2026-12-03 "
+                         "on the copper hotend: 0.10 sat too low at the back "
+                         "of a full plate and ended in 11518, 0.15 printed "
+                         "perfectly. Steps below 0.05 measure only scatter. "
+                         "0 smears and clogs the purge, 0.35 will not "
+                         "adhere. Also shifts the hardcoded purge line.")
     ap.add_argument("--walls", type=int, default=None, metavar="N",
                     help="perimeter loops per side (profile default 2). A thin "
                          "wall the loops do not fill keeps a sliver of sparse "
@@ -984,7 +1094,9 @@ def main():
                          "transparent'. Der Slicer legt dann einen "
                          "Wischturm an und wechselt im Druck das Material.")
     ap.add_argument("--brim", action="store_true", default=None,
-                    help="Rand erzwingen (sonst gilt der Profilwert)")
+                    help="Rand erzwingen (sonst gilt der Profilwert; das "
+                         "Prozessprofil 'joba CLI-Werte' hat seit "
+                         "2026-12-03 keinen)")
     ap.add_argument("--allow-temp-mismatch", action="store_true",
                     help="do not fail when a multi-material job changes "
                          "between filaments whose nozzle temperature ranges "
@@ -1040,17 +1152,15 @@ def main():
     ap.add_argument("--center", default=None, metavar="X,Y",
                     help="put the model's XY centre on plate coordinates X,Y "
                          "instead of the plate middle, and switch the arranger "
-                         "off. Use it to keep a part clear of the bed's high "
-                         "spot at the back left - a 60 mm circle around "
-                         "(50,200) whose first layer comes out smeared. Round "
-                         "parts up to 152 mm across clear it wherever they "
-                         "sit; up to 195 mm try --center 140,110; rectangles "
-                         "fit 226x158 in front of it or 158x226 to its right. "
-                         "The summary reports the centre read back out of the "
-                         "gcode and how much of the first layer still lands in "
-                         "the bump. Implies --no-orient: the slicer's orient "
+                         "off. The summary reports the centre read back out "
+                         "of the gcode. Implies --no-orient: the slicer's orient "
                          "step repositions the object and throws the placement "
                          "away, so orient the model before placing it")
+    ap.add_argument("--tower", default=None, metavar="X,Y[,W]",
+                    help="multi-material: front-left corner of the prime "
+                         "tower on the plate, optionally its width (profile "
+                         "default 30). Sets rotation 0, brim 1, rectangular "
+                         "wall. The plant-label plates use 13,118.5,15")
     ap.add_argument("--cooldown-fan", type=int, default=300, metavar="S",
                     help="after the print, run the side fan (P2, the one "
                          "blowing across the bed) for S seconds to cool the "
@@ -1104,10 +1214,22 @@ def main():
                          "apply to (default 1, i.e. the slicer's own initial "
                          "layer). 2 also welds layer 2 onto a marginal layer "
                          "1, which the slicer cannot express on its own")
-    ap.add_argument("--start-speed", type=float, default=None, metavar="MM/S",
-                    help="print speed for the start layers (profile default "
-                         "60). Halving it gives a marginal first layer time "
-                         "to bond; travel speed is left alone")
+    ap.add_argument("--start-speed", type=float, default=START_SPEED_DEFAULT,
+                    metavar="MM/S",
+                    help="print speed for the start layers (default "
+                         "%(default)s, env KOBRA_START_SPEED; 0 = profile "
+                         "speed). 10 mm/s took 76 min for one full-plate "
+                         "layer, 20 laid it perfectly; travel speed is left "
+                         "alone")
+    ap.add_argument("--color-speed", type=float, default=COLOR_SPEED_DEFAULT,
+                    metavar="MM/S",
+                    help="multi-material: print speed for every filament "
+                         "except the one the job starts with (default "
+                         "%(default)s, env KOBRA_COLOR_SPEED; 0 = off). Meant "
+                         "for lettering or inlays in a second colour on top "
+                         "of a base; the prime tower keeps its speed. Slows "
+                         "whole bands too if a part changes colour in bands - "
+                         "pass 0 there")
     ap.add_argument("--start-temp", type=float, default=None, metavar="C",
                     help="nozzle temperature for the start layers only, "
                          "unlike --temp which sets the whole print. Hotter "
@@ -1123,8 +1245,12 @@ def main():
         ap.error("--temp must be between 150 and 300")
     if args.flow_scale is not None and not 0.5 <= args.flow_scale <= 1.5:
         ap.error("--flow-scale must be between 0.5 and 1.5")
-    if args.start_speed is not None and not 1 <= args.start_speed <= 300:
-        ap.error("--start-speed must be between 1 and 300")
+    if args.start_speed is not None and not 0 <= args.start_speed <= 300:
+        ap.error("--start-speed must be between 0 (off) and 300")
+    if not args.start_speed:
+        args.start_speed = None
+    if not 0 <= args.color_speed <= 300:
+        ap.error("--color-speed must be between 0 (off) and 300")
     if args.start_temp is not None and not 150 <= args.start_temp <= 300:
         ap.error("--start-temp must be between 150 and 300")
     if args.bed_temp is not None and not 0 <= args.bed_temp <= 110:
@@ -1133,6 +1259,13 @@ def main():
         ap.error("--start-layers must be >= 1")
     if args.first_layer_height is not None and not 0.05 <= args.first_layer_height <= 0.6:
         ap.error("--first-layer-height must be between 0.05 and 0.6")
+    if args.tower:
+        try:
+            args.tower = [float(v) for v in args.tower.split(",")]
+        except ValueError:
+            ap.error("--tower takes X,Y or X,Y,W, e.g. --tower 13,118.5,15")
+        if len(args.tower) not in (2, 3):
+            ap.error("--tower takes X,Y or X,Y,W")
     center = None
     if args.center is not None:
         try:
@@ -1309,6 +1442,7 @@ def main():
         start_fastest = start_mean = None
         if args.start_speed is not None:
             start_fastest, start_mean = start_layer_speed(out, args.start_layers)
+        color = color_speed(out, args.color_speed)
         if args.cooldown_fan > 0:
             add_cooldown(out, args.cooldown_fan)
         info = gcode_info(out)
@@ -1338,6 +1472,18 @@ def main():
         info["start_speed_applied"] = (
             None if args.start_speed is None or start_fastest is None
             else start_fastest <= args.start_speed + 0.5)
+        info["color_speed"] = args.color_speed or None
+        info["color_tools"] = color["tools"]
+        info["color_layers"] = color["layers"]
+        info["color_feedrates_capped"] = color["capped"]
+        info["color_speed_max"] = color["max"]
+        info["color_speed_applied"] = (
+            None if not args.color_speed or color["max"] is None
+            else color["max"] <= args.color_speed + 0.5)
+        if info["color_speed_applied"] is False:
+            print("kobra-slice: WARNUNG: --color-speed %g angefordert, die "
+                  "Zweitfarbe laeuft aber mit bis zu %s mm/s"
+                  % (args.color_speed, color["max"]), file=sys.stderr)
         info["bed_temp_req"] = args.bed_temp
         # Same reasoning as temp_applied: G9111 is what the printer obeys, so
         # the check is against the gcode and not against the request.
@@ -1369,9 +1515,7 @@ def main():
         # Placement is verified the same way --temp is: against the finished
         # gcode, never against the request. The mesh is moved before a slicer
         # that can still rotate it, so only the readback knows where the part
-        # ended up. The bump figure comes free from the same pass and is
-        # reported for every slice, arranged or placed - it is the number that
-        # predicts a smeared first layer.
+        # ended up.
         foot = gcode_footprint(out)
         info["footprint"] = foot
         info["center"] = list(center) if center else None
@@ -1388,12 +1532,6 @@ def main():
                   "an den Rand sollte)"
                   % (center[0], center[1], foot["cx"], foot["cy"]),
                   file=sys.stderr)
-        if foot and foot["bump_pct"] > 0:
-            print("kobra-slice: HINWEIS: %.1f %% der ersten Schicht (%.0f von "
-                  "%.0f mm Weg) liegen in der Bettbeule hinten links (Kreis um "
-                  "%g,%g, Radius %g) - dort wird die erste Lage breitgequetscht"
-                  % (foot["bump_pct"], foot["bump_mm"], foot["l1_mm"],
-                     BUMP_X, BUMP_Y, BUMP_R), file=sys.stderr)
 
         if info["temp_applied"] is False:
             # stderr, so --json consumers see it too and a script that only
@@ -1498,11 +1636,6 @@ def main():
                          else "  <- --center %g,%g NICHT uebernommen" % center))
                 if center is not None:
                     print("  placement  orientation off (--center implies it)")
-                print("  bed bump   %s"
-                      % ("clear of the back-left bump" if foot["bump_pct"] == 0
-                         else "%.1f %% of the first layer path (%.0f of %.0f mm)"
-                              % (foot["bump_pct"], foot["bump_mm"],
-                                 foot["l1_mm"])))
             print("  filament profile: %s" % info["filament_profile"])
             print("  machine profile:  %s  (z_offset %s)"
                   % (info["machine_profile"], info["z_offset"]))
@@ -1531,6 +1664,15 @@ def main():
                              "" if info["start_speed_applied"]
                              else "  <- --start-speed %g NICHT uebernommen"
                                   % args.start_speed))
+            if info["color_layers"]:
+                print("  colour speed:     T%s max %g mm/s in %d layers (%d "
+                      "feedrates capped), gemessen max %s mm/s%s"
+                      % (",".join(str(t) for t in info["color_tools"]),
+                         args.color_speed, info["color_layers"],
+                         info["color_feedrates_capped"],
+                         info["color_speed_max"],
+                         "" if info["color_speed_applied"] is not False
+                         else "  <- NICHT uebernommen"))
             if info["ironing"]:
                 print("  ironing:          top surfaces")
             if info["slow_overhangs"]:

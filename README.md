@@ -204,7 +204,10 @@ variables adjust the defaults, which are those of the author's own setup:
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `KOBRA_MACHINE` | `kobra-slice` | name of your machine profile (default: a profile named "... joba hardened z+0.10") |
+| `KOBRA_MACHINE` | `kobra-slice` | name of your machine profile (default: a profile named "... joba hardened z+0.15") |
+| `KOBRA_Z_OFFSET` | `kobra-slice`, `kobra-3mf` | default `--z-offset`, 0.15 |
+| `KOBRA_START_SPEED` | `kobra-slice` | default `--start-speed` for the first layer, 20 mm/s (0 = profile speed) |
+| `KOBRA_COLOR_SPEED` | `kobra-slice` | default `--color-speed`, 10 mm/s for every filament but the first-layer one (0 = off) |
 | `KOBRA_FILAMENT` | `kobra-slice` | default `--filament` substring |
 | `KOBRA_PROCESS` | `kobra-slice` | default `--process` substring |
 | `KOBRA_PROFILE_DIR` | `kobra-slice` | where to read user profiles instead of the slicer's own folder |

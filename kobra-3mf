@@ -139,11 +139,16 @@ def main():
                          "Plattenrand entfernt")
     ap.add_argument("--vorne", type=float, default=None, metavar="MM",
                     help="Abstand der Teile vom vorderen Plattenrand")
-    ap.add_argument("--machine", default="joba hardened",
+    ap.add_argument("--machine", default="joba hardened z+0.15",
                     help="Maschinenprofil, dessen Werte uebernommen werden "
                          "(Vorgabe: %(default)s). Ohne dies gilt die "
                          "Maschine der Vorlage - und deren z_offset ist 0, "
                          "was jeden Druck von der Platte holt.")
+    ap.add_argument("--z-offset", type=float,
+                    default=float(os.environ.get("KOBRA_Z_OFFSET", "0.15")),
+                    help="z_offset fuer das Projekt (Vorgabe %(default)s, wie "
+                         "kobra-slice; env KOBRA_Z_OFFSET). Ueberschreibt den "
+                         "Wert des Maschinenprofils (dessen Name sagt z+0.10)")
     ap.add_argument("--process", default="joba CLI-Werte",
                     help="Prozessprofil, dessen Werte uebernommen werden "
                          "(Vorgabe: %(default)s). Sonst gelten die der "
@@ -206,7 +211,7 @@ def main():
         # Gruppen nebeneinander anordnen, mit Rand zum Plattenrand und
         # Abstand untereinander. Nur in Y zu stapeln reicht nicht: der
         # Slicer bricht bei jeder Beruehrung mit "slicing result conflict"
-        # ab, und die Bettbeule hinten links will ohnehin gemieden werden.
+        # ab.
         LUECKE, RAND = 12.0, 15.0
         PLATTE = 250.0
         masse = {}
@@ -481,10 +486,12 @@ def main():
                     # verworfen und faellt stumm auf 0 zurueck.
                     dm[k] = str(v) if isinstance(v, (int, float)) else v
                     n += 1
+            if a.z_offset is not None:
+                dm["z_offset"] = "%g" % a.z_offset
             _j.dump(dm, open(cfgm, "w"), indent=4, ensure_ascii=False)
             print("  Maschine: %s (%d Werte, z_offset %s)"
                   % (os.path.basename(mc[0]).split(" - ")[-1][:-5], n,
-                     md.get("z_offset")))
+                     dm.get("z_offset")))
 
         # Obergrenzen fuer alle Slots, auch die aus der Vorlage. Sonst
         # bleiben dort deren Werte stehen (90/100 % Luefter), und beim

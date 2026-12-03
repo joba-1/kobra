@@ -82,7 +82,7 @@ def cmd_print(a):
     # meaningless. The first-layer recipe is the one calibrated for this
     # machine - a calibration plate that lifts measures nothing.
     cmd = ["kobra-slice", stl, "-o", gcode,
-           "--filament", a.filament, "--z-offset", "0.10", "--layer", "0.2",
+           "--filament", a.filament, "--layer", "0.2",
            "--walls", "6", "--no-arrange", "--no-orient",
            "--first-layer-height", "0.3", "--bed-temp", str(a.bed_temp),
            "--start-layers", "2", "--start-speed", "30",
